@@ -42,9 +42,6 @@
 	position: relative;
 	display: flex;
 }
-.scorewrap-change {
-	display: flex;
-}
 /*
  * One layer for all the bars, so that every staff is behind everything on it, the bar line before
  * included.
@@ -70,6 +67,14 @@
 	top: 0;
 	left: 0;
 	width: 100%;
+}
+/*
+ * A change of time at the end of a bar, which takes no room: past a line's end, it's in the margin
+ * kept for it; otherwise it's over the same time at the start of the next bar.
+ */
+.scorewrap-warning {
+	display: flex;
+	width: 0;
 }
 .scorewrap-gap {
 	position: relative;

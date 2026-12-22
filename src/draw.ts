@@ -6,6 +6,7 @@ import {
 	endingsIn,
 	findMei,
 	onsetsIn,
+	gracesIn,
 	readAbc,
 	readTempo,
 	startsIn,
@@ -64,6 +65,8 @@ const STEMS_APART = 120;
 const STEEP = 1 / 4;
 // The room at the start of a bar for the end of a tie from the last one, in case it starts a line.
 const TIE_ROOM = 120;
+// How far the staff goes on past a change of time shown at the end of a line.
+const WARNING_END = 90;
 // The note in a metronome mark: its size, the space around it, and how far its middle is above the line.
 const BEAT = { size: 0.6, space: 110, rise: 55, height: 700 };
 // How far a spread chord's line reaches left of where Verovio says it is, and the width of the sign
@@ -269,6 +272,21 @@ function reach(node: Element, skip?: (e: Element) => boolean): [number, number] 
 	return [left, right];
 }
 
+/** How far right a drawing goes, its symbols' shapes included. */
+function rightOf(node: Element, { shapes }: Symbols): number {
+	let right = reach(node)[1];
+	visit(node, 'element', (e) => {
+		if (e.tagName !== 'use') return;
+		const code = String(e.properties.xLinkHref).slice(1).split('-')[0];
+		const [x, , size] = String(e.properties.transform)
+			.match(/-?[\d.]+/g)!
+			.map(Number);
+		const xs = (shapes.get(code)?.match(/-?[\d.]+/g) ?? []).filter((_, i) => i % 2 === 0);
+		right = Math.max(right, x + Math.max(0, ...xs.map(Number)) * size);
+	});
+	return right;
+}
+
 /** A stretch of the line, drawn whole: a note, a beamed group, a bar line. */
 interface Piece {
 	bar: number;
@@ -332,6 +350,31 @@ function readBeams(beam: Element): Beamed {
 		return stem ? numbersIn(stem.properties.d)[0] : reach(note)[0];
 	});
 	return { beams: elementsOf(beam).filter(isPolygon), notes, stems };
+}
+
+/** A tuplet's bracket: a line over its notes, a hook at each end, and a gap in the middle for its number. */
+function readBracket(bracket: Element): Span {
+	const [x0, hook, , y, x1] = numbersIn(elementsOf(bracket)[0].properties.points);
+	const [x3, , , , x2] = numbersIn(elementsOf(bracket)[1].properties.points);
+	const [left, right] = [Math.min(x0, x3), Math.max(x0, x3)];
+	const gap = [Math.min(x1, x2), Math.max(x1, x2)].map((x) => (x - left) / (right - left));
+	return {
+		left,
+		right,
+		draw([t0, t1], from, to) {
+			const at = (t: number) => Math.round(from + ((t - t0) / (t1 - t0 || 1)) * (to - from));
+			const parts = [
+				[t0, Math.min(t1, gap[0])],
+				[Math.max(t0, gap[1]), t1]
+			].filter(([a, b]) => b > a);
+			const d = [
+				t0 === 0 ? `M${at(0)} ${Math.round(hook)}V${Math.round(y)}` : '',
+				...parts.map(([a, b]) => `M${at(a)} ${Math.round(y)}H${at(b)}`),
+				t1 === 1 ? `M${at(1)} ${Math.round(y)}V${Math.round(hook)}` : ''
+			].join('');
+			return d ? line(d) : el('g', {}, []);
+		}
+	};
 }
 
 function readHairpin(hairpin: Element): Span {
@@ -455,6 +498,7 @@ function cut(
 	starts: Start[],
 	endings: Ending[],
 	onsets: Map<string, number>,
+	graces: Set<string>,
 	beats: Map<string, Beat>,
 	labels: Labels = new Map()
 ): Element {
@@ -470,7 +514,21 @@ function cut(
 	const joins: { node: Element; bar: number }[] = [];
 	const across: Span[] = [];
 	const beamed: Beamed[] = [];
+	// Beamed groups that a slur goes from one to the other of, in a bar: drawn in one box, with it.
+	const slurred = new Map<Beamed['beams'], Beamed['beams']>();
 	const ledgers: Element[] = [];
+	// A tuplet's number: with the note it's over.
+	const numbers: Element[] = [];
+	/** A layer's notes, and those in its tuplets: a tuplet's bracket goes over them, as a slur does. */
+	const notesIn = (node: Element): Element[] => {
+		if (!isKind(node, 'tuplet')) return [node];
+		return elementsOf(node).flatMap((part) => {
+			if (isKind(part, 'tupletNum')) numbers.push(part);
+			else if (isKind(part, 'tupletBracket')) across.push(readBracket(part));
+			else return notesIn(part);
+			return [];
+		});
+	};
 	const times = new Map<number, Piece>();
 	const staff: Element[] = [];
 	/** When a note, or the first of a group, starts. */
@@ -494,19 +552,21 @@ function cut(
 				if (e.tagName === 'path') {
 					if (bar === 0) staff.push(e);
 				} else if (isKind(e, 'ledgerLines')) ledgers.push(...elementsOf(e));
-				else if (isKind(e, 'layer'))
-					for (const note of elementsOf(e)) {
+				else if (isKind(e, 'layer')) {
+					const notes = elementsOf(e).flatMap(notesIn);
+					for (const note of notes) {
 						// A beamed group's notes are each a piece, with the beams over them.
 						const isBeamed = isKind(note, 'beam') && note.children.some(isPolygon);
 						if (isBeamed) beamed.push(readBeams(note));
 						for (const one of isBeamed ? elementsOf(note).filter((n) => !isPolygon(n)) : [note]) {
 							// A clef that ends a bar is for the next.
-							const isNext = one === elementsOf(e).at(-1);
+							const isNext = one === notes.at(-1);
 							if (isKind(one, 'clef'))
 								labels.set(String(one.properties.id), { sign: String(isNext ? bar + 1 : bar) });
 							add(isKind(one, 'clef') ? 'sign' : 'note', one, 40, onsetOf(one));
 						}
 					}
+				}
 				// Those of the first line are in the column.
 				else if (bar === 0 && isKind(e, 'clef', 'keySig')) continue;
 				else if (isKind(e, 'clef', 'keySig', 'meterSig')) {
@@ -564,6 +624,18 @@ function cut(
 
 	// Marks belong to the piece they start in.
 	const held = new Set<number>();
+	// Grace notes stay by the note they lead to.
+	const isGrace = (node: Element) => {
+		const notes: Element[] = [];
+		visit(node, 'element', (e) => {
+			if (isKind(e, 'note')) notes.push(e);
+		});
+		return notes.length > 0 && notes.every((n) => graces.has(String(n.properties.id)));
+	};
+	pieces.forEach((piece, i) => {
+		if (piece.kind === 'note' && piece.nodes.every(isGrace) && pieces[i + 1]?.bar === piece.bar)
+			held.add(i + 1);
+	});
 	const holding = new Map(pieces.map((p) => [p, [...p.nodes]]));
 	let top = -ABOVE;
 	for (const { node: join, bar } of joins) {
@@ -578,6 +650,17 @@ function cut(
 		const pieceOf = (id: string) => pieces.find((p) => p.nodes.some((n) => hasId(n, id)));
 		let on = note ? pieceOf(note) : undefined;
 		if (isKind(join, 'slur', 'tie')) {
+			// A slur from a beamed group, to it or another in the bar, is drawn with its beams, and
+			// stretches as they do, so the notes needn't be held together where it's steep.
+			const [starts, ends] = [note, endOfMark(join)].map((id) =>
+				beamed.find((g) => id && g.notes.some((n) => hasId(n, id)))
+			);
+			const isInBar = starts && ends && pieceOf(note!)?.bar === pieceOf(endOfMark(join))?.bar;
+			if (isKind(join, 'slur') && starts && ends && isInBar) {
+				starts.beams.push(...(tidy([join], symbols) as Element[]));
+				if (starts !== ends) slurred.set(starts.beams, ends.beams);
+				continue;
+			}
 			// From in the one piece to in the other, so that it goes over the gaps between.
 			const last = pieceOf(endOfMark(join));
 			const from = on ? Math.min(left, endOf(pieces.indexOf(on)) - 1) : left;
@@ -616,7 +699,7 @@ function cut(
 				Number(elementsOf(join)[0].properties.y) - BEAT.rise - BEAT.height * BEAT.size
 			);
 	}
-	for (const ledger of ledgers) {
+	for (const ledger of [...ledgers, ...numbers]) {
 		const [left, right] = reach(ledger);
 		holding.get(pieces[pieceAt((left + right) / 2)])!.push(ledger);
 	}
@@ -661,7 +744,7 @@ function cut(
 				return el('path', { d: `M${from} ${y}H${to}`, strokeWidth: String(STAFF_LINE) });
 			})
 		);
-	// The staff's lines, over any width; a little too long, so neighbours leave no seam.
+	// The staff's lines, over any width.
 	const stretched = (nodes: Element[]) =>
 		el(
 			'svg',
@@ -680,7 +763,9 @@ function cut(
 		shared.push(el('g', { id }, nodes));
 		return () => el('use', { xLinkHref: `#${id}` });
 	};
-	const staffOf = share('staff', [move(staffLines(-1, 101), 0, -line0)]);
+	// A bar's reach a little back, under the bar before, so that there's no seam; but not past its end,
+	// where they'd show past the last bar line.
+	const staffOf = share('staff', [move(staffLines(-1, 100), 0, -line0)]);
 	const lines = () => stretched([staffOf()]);
 	// The gaps that stretch, and the room for a change of time, each with how much of a span is in it.
 	const gaps = new Map<number, number>();
@@ -812,8 +897,18 @@ function cut(
 	const widths: number[] = [];
 	// The box each of the tune's bars is in: bars that a tie joins share one.
 	const boxOf: number[] = [];
-	// A line that starts with a change of time shows it, from the column, in room its first bar leaves.
+	// A change of time is drawn in room at the start of its bar. It's shown at the end of the bar before
+	// as well, taking no room there: where that bar ends a line, it goes on past it, into a margin kept
+	// for it; where it doesn't, it's over the same time in the next bar, and is the one time.
 	const widthOf = (sign: Piece) => endOf(pieces.indexOf(sign)) - sign.from;
+	const warnings = new Map(
+		[...times.values()].map((time) => {
+			const right = Math.max(...holding.get(time)!.map((n) => rightOf(n, symbols))) + WARNING_END;
+			return [time, right - time.from] as const;
+		})
+	);
+	const margin = Math.max(0, ...warnings.values());
+	const marginStyle = margin ? `padding-right:${em(margin)}` : undefined;
 	const blank = (width: number) => el('svg', { width: em(width), height: em(tall) });
 	let children: Element[] = [lines()];
 	let wide = 0;
@@ -830,15 +925,22 @@ function cut(
 		})
 		.sort((a, b) => a.first - b.first);
 	const rigid = new Set(groups.filter((g) => pieces[g.first].bar !== pieces[g.last].bar));
+	/** The last piece of a group, or of the one its slur goes to. */
+	const endOfGroup = (group: (typeof groups)[number]) => {
+		const to = slurred.get(group.beams);
+		return Math.max(group.last, groups.find((g) => g.beams === to)?.last ?? 0);
+	};
 	const hold = (group: (typeof groups)[number]) => {
 		rigid.add(group);
-		for (let i = group.first + 1; i <= group.last; i++) held.add(i);
+		for (let i = group.first + 1; i <= endOfGroup(group); i++) held.add(i);
 	};
 	rigid.forEach(hold);
 	interface Box {
 		from: number;
 		to: number;
 		groups: typeof groups;
+		/** The last piece a slur from one of its groups goes to. */
+		reach: number;
 		/** Where each run with stems is, for the beams: at its stems. */
 		at: Map<number, number>;
 	}
@@ -860,10 +962,12 @@ function cut(
 			const [from, to] = [runOf.get(group.first)!, runOf.get(group.last)!];
 			if (rigid.has(group) || from === to) continue;
 			const last = boxes.at(-1);
-			if (last && from <= last.to) {
+			const reach = endOfGroup(group);
+			if (last && (from <= last.to || group.first <= last.reach)) {
 				last.to = Math.max(last.to, to);
+				last.reach = Math.max(last.reach, reach);
 				last.groups.push(group);
-			} else boxes.push({ from, to, groups: [group], at: new Map() });
+			} else boxes.push({ from, to, reach, groups: [group], at: new Map() });
 		}
 		again = false;
 		for (const box of boxes) {
@@ -923,8 +1027,15 @@ function cut(
 			...bracketsOver(pieces[i].from, endOf(next - 1)),
 			...spansOver(pieces[i].from, endOf(next - 1))
 		]);
-		(open ? open.children : children).push(drawn);
-		wide += endOf(next - 1) - pieces[i].from;
+		const warning = next === i + 1 && warnings.get(pieces[i]);
+		if (warning) {
+			const { from } = pieces[i];
+			const shown = draw(from, from + warning, nodes, [staffLines(from, from + warning)]);
+			children.push(el('span', { className: ['scorewrap-warning'] }, [shown]));
+		} else {
+			(open ? open.children : children).push(drawn);
+			wide += endOf(next - 1) - pieces[i].from;
+		}
 		if (open?.box.to === n) {
 			// The beams, from the first stem to the last, wherever the box puts them.
 			const [first, last] = [open.box.at.get(open.box.from)!, open.box.at.get(open.box.to)!];
@@ -965,12 +1076,14 @@ function cut(
 			if (room) {
 				wide = room;
 				const at = after.from;
+				const time = times.get(after.bar);
+				const from = time ? time.from : at;
 				children.push(
 					draw(
-						at,
-						at + room,
-						[],
-						goingOn(at, 0, room).map((e) => move(e, at, 0))
+						from,
+						from + room,
+						time ? holding.get(time)! : [],
+						goingOn(at, 0, room).map((e) => move(e, from, 0))
 					)
 				);
 			}
@@ -985,8 +1098,7 @@ function cut(
 	/**
 	 * The clefs and keys. Which line a change falls on depends on the page's width, so it's measured by
 	 * copies of the bars, without their music: they wrap as the real ones do, so a copy of those up to
-	 * the change is as tall as the lines that start in the old key. One more bar, and it's a line taller
-	 * only if that bar starts a line, which then shows the new time. Each copy holds, and cuts off, what
+	 * the change is as tall as the lines that start in the old key. Each copy holds, and cuts off, what
 	 * goes beside its lines; the next goes on below it.
 	 */
 	const column = (): Element => {
@@ -1009,7 +1121,7 @@ function cut(
 				blank(room - start),
 				el(
 					'div',
-					{ className: ['scorewrap-bars'] },
+					{ className: ['scorewrap-bars'], style: marginStyle },
 					widths
 						.slice(0, box)
 						.map((w) =>
@@ -1022,16 +1134,10 @@ function cut(
 		let shown: Element[] = [];
 		let from = 0;
 		for (const [n, bar] of changes.entries()) {
-			const time = times.get(bar);
 			// Past the box the change is in: the bar before's, or one that a tie makes of both.
 			const box = boxOf[bar - 1] + 1;
 			shown = upTo(box, [...shown, ...clefs(n, box - from)]);
 			from = box;
-			if (time && boxOf[bar] === box) {
-				const drawn = draw(time.from, time.from + widthOf(time), time.nodes);
-				const line = el('div', { className: ['scorewrap-change'] }, [beside(n + 1), drawn]);
-				shown = upTo(box + 1, [...shown, line]);
-			}
 		}
 		return el('div', { className: ['scorewrap-clefs'] }, [
 			...shown,
@@ -1042,7 +1148,7 @@ function cut(
 	return el('div', { className: ['scorewrap-tune'] }, [
 		el('svg', { className: ['scorewrap-symbols'] }, [el('defs', {}, shared)]),
 		blank(room - start),
-		el('div', { className: ['scorewrap-bars'] }, bars),
+		el('div', { className: ['scorewrap-bars'], style: marginStyle }, bars),
 		clefs
 	]);
 }
@@ -1114,7 +1220,8 @@ function engrave(tk: Toolkit, abc: string, prefix: string, symbols: Symbols): El
 			note: elementsOf(layer).map((part) => move(part, -x, -y))
 		});
 	}
-	return cut(drawing, prefix, symbols, starts, endingsIn(mei), onsetsIn(mei), beats);
+	const [endings, onsets, graces] = [endingsIn(mei), onsetsIn(mei), gracesIn(mei)];
+	return cut(drawing, prefix, symbols, starts, endings, onsets, graces, beats);
 }
 
 /** How the classes it puts on what it draws are named: given "bar", say. */

@@ -351,6 +351,33 @@ function eventsIn(root: Mei, clefs = false): Event[] {
 	return found;
 }
 
+/**
+ * Verovio beams grace notes with the notes beside them, as if they were some, and draws them so. Each
+ * is taken out, and grace notes together beamed on their own.
+ */
+function beamGraces(root: Mei) {
+	const isGrace = (n: Mei) => Boolean(n.attrs.grace);
+	for (const node of elementsIn(root)) beamGraces(node);
+	root.children = root.children.flatMap((child) => {
+		if (typeof child === 'string' || child.name !== 'beam') return [child];
+		const inside = elementsIn(child);
+		if (inside.every(isGrace) || !inside.some(isGrace)) return [child];
+		const runs: Mei[][] = [];
+		for (const node of inside)
+			if (runs.length && isGrace(runs.at(-1)![0]) === isGrace(node)) runs.at(-1)!.push(node);
+			else runs.push([node]);
+		let attrs = child.attrs;
+		return runs.map((run) => {
+			if (run.length === 1) return run[0];
+			if (isGrace(run[0])) return { name: 'beam', attrs: {}, children: run };
+			// The notes keep the beam's own attributes; there's one such run, or the first of several.
+			const beam = { name: 'beam', attrs, children: run };
+			attrs = {};
+			return beam;
+		});
+	});
+}
+
 /** Verovio reads a tuplet only where its notes are beamed: puts back those of crotchets and longer. */
 function addTuplets(section: Mei, { tuplets, events }: ReturnType<typeof tupletsIn>) {
 	const found = eventsIn(section);
@@ -444,6 +471,12 @@ export function onsetsIn(mei: Mei): Map<string, number> {
 	};
 	for (const layer of findMei(mei, 'layer')) walk(layer, 0, 1);
 	return onsets;
+}
+
+/** The grace notes, and those of grace chords. */
+export function gracesIn(mei: Mei): Set<string> {
+	const graces = findMei(mei, 'note', 'chord').filter((n) => n.attrs.grace);
+	return new Set(graces.flatMap((g) => [g, ...findMei(g, 'note')]).map((n) => n.attrs['xml:id']));
 }
 
 /** How long a voice's part is, in crotchets; Infinity if it's a rest as long as the bar. */
@@ -643,6 +676,7 @@ function readVoice(
 	if (!section) return { mei, endings: [] };
 	if (isOpen) findMei(section, 'measure').at(-1)!.attrs.right = 'invis';
 	const compound = header.some((l) => /^M:\s*(6|9|12)\//.test(l));
+	beamGraces(section);
 	addTuplets(section, tupletsIn(body, compound));
 	addWords(section, body);
 	addChanges(section, findMei(mei, 'staffDef')[0], clef, changes);
@@ -789,7 +823,81 @@ export function readAbc(read: Read, abc: string): Mei {
 		const children = section.children.slice(at, at + count);
 		section.children.splice(at, count, { name: 'ending', attrs, children });
 	}
+	countBars(mei);
 	return mei;
+}
+
+/** A time's bar, in crotchets (0 with none), and the note it counts in, from where it's set. */
+export function timeIn({ attrs, children }: Mei): { length: number; unit: number } {
+	const meter = findMei({ name: '', attrs: {}, children }, 'meterSig')[0]?.attrs;
+	const [count, unit] = [meter?.count ?? attrs['meter.count'], meter?.unit ?? attrs['meter.unit']];
+	return {
+		length: count && unit ? (Number(count) * 4) / Number(unit) : 0,
+		unit: Number(unit ?? 4)
+	};
+}
+
+/** A bar as musicians count it. */
+export interface Counted {
+	/** Its number; for a rest of several bars, the first's. An upbeat's is 0. */
+	number: number;
+	/** The last bar's number, for a rest of several; otherwise its own. */
+	to: number;
+	upbeat: boolean;
+	/** The rest of a bar that a repeat or an ending splits. */
+	rest: boolean;
+	/** How long it is, in crotchets, where that's shorter than its time. */
+	short?: number;
+	/** The note its time counts in. */
+	unit: number;
+}
+
+/**
+ * A tune's bars, numbered from the first full one: notes before it are an upbeat. A repeat can split a
+ * bar in two, which have one number; so can endings, each of which has the rest of the bar. Refuses
+ * a bar longer than its time.
+ */
+export function countBars(mei: Mei): Counted[] {
+	const section = findMei(mei, 'section')[0];
+	let time = timeIn(findMei(mei, 'scoreDef')[0]);
+	const endings = endingsIn(mei);
+	let number = 0;
+	let left = 0;
+	let beforeEnding = { left, number };
+	let bar = 0;
+	const counted: Counted[] = [];
+	for (const node of findMei(section, 'scoreDef', 'measure')) {
+		if (node.name === 'scoreDef') {
+			const now = timeIn(node);
+			if (now.length) time = now;
+			continue;
+		}
+		const ending = endings.findIndex((e) => e.from <= bar && bar <= e.to);
+		if (endings[ending]?.from === bar) {
+			if (endings[ending - 1]?.to === bar - 1) left = beforeEnding.left;
+			else beforeEnding = { left, number };
+		}
+		bar += 1;
+		const length = Math.max(...findMei(node, 'layer').map(lengthIn));
+		const short = length < time.length - 0.001;
+		if (time.length && Number.isFinite(length) && length > time.length + 0.001)
+			throw new Error(`bar ${number + 1} is longer than its time`);
+		const one = { upbeat: false, rest: false, short: short ? length : undefined, unit: time.unit };
+		if (short && left && Math.abs(length - left) < 0.001) {
+			const of = ending === -1 ? number : beforeEnding.number;
+			counted.push({ ...one, number: of, to: of, rest: true });
+			left = 0;
+		} else {
+			const upbeat = short && !number;
+			if (!upbeat) number += 1;
+			const first = number;
+			// A rest of several bars is drawn as one.
+			number += Number(findMei(node, 'multiRest')[0]?.attrs.num ?? 1) - 1;
+			counted.push({ ...one, number: upbeat ? 0 : first, to: number, upbeat });
+			left = short && !upbeat ? time.length - length : 0;
+		}
+	}
+	return counted;
 }
 
 /** A tune's endings, by the bars they're over. */

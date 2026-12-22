@@ -96,6 +96,58 @@ describe('a tune, drawn', () => {
 		expect(count(html, /<polygon/g)).toBeGreaterThan(0);
 	});
 
+	it('draws a tuplet’s notes each in its piece, its number with the middle one, and its bracket over all', async () => {
+		// Beamed: each note can move apart from the next, its beams stretching, and the number goes with them.
+		const beamed = await render('M:4/4\nL:1/8\nK:C\n(3fga (3gfe d2B2 |]');
+		expect(count(beamed, /class="scorewrap-gap"/g)).toBe(8);
+		expect(count(beamed, /class="scorewrap-beams"/g)).toBe(2);
+		expect(count(beamed, /href="#[^"]*-E883"/g)).toBe(2);
+		// Not beamed: a gap between each note, and the bracket over each piece and gap, but its middle.
+		const bracketed = await render('M:4/4\nL:1/4\nK:C\n(3CDE F2 |]');
+		expect(count(bracketed, /class="scorewrap-gap"/g)).toBe(4);
+		expect(count(bracketed, /href="#[^"]*-E883"/g)).toBe(1);
+		const lines = [...bracketed.matchAll(/<path d="(M[^"]*)" fill="none"/g)].map((m) => m[1]);
+		expect(lines).toHaveLength(5);
+		expect(lines.filter((d) => /V/.test(d))).toHaveLength(2);
+	});
+
+	it('draws a slur within a beamed group with its beams, so its notes needn’t be held together', async () => {
+		const html = await render('M:3/4\nL:1/8\nK:G\n(FGA) B c>d |]');
+		const plain = await render('M:3/4\nL:1/8\nK:G\nFGA B c>d |]');
+		expect(count(html, /class="scorewrap-gap"/g)).toBe(count(plain, /class="scorewrap-gap"/g));
+		const [slurred] = html.split('class="scorewrap-beams"').slice(1);
+		expect(count(slurred.split('</span>')[0], /d="M[^"]*C/g)).toBe(1);
+	});
+
+	it('draws a slur from one beamed group to another in one box, with their beams', async () => {
+		const html = await render('M:3/4\nL:1/8\nK:G\n(FG A)B c>d |]');
+		const plain = await render('M:3/4\nL:1/8\nK:G\nFG AB c>d |]');
+		expect(count(html, /class="scorewrap-gap"/g)).toBe(count(plain, /class="scorewrap-gap"/g));
+		expect(count(plain, /class="scorewrap-beamed"/g)).toBe(3);
+		expect(count(html, /class="scorewrap-beamed"/g)).toBe(2);
+		const [slurred] = html.split('class="scorewrap-beams"').slice(1);
+		expect(count(slurred.split('</span>')[0], /d="M[^"]*C/g)).toBe(1);
+	});
+
+	it('draws grace notes apart from the beam beside them, and keeps them by the note they lead to', async () => {
+		const html = await render('M:2/4\nL:1/8\nK:C\n{f}e>d cB | {ag}d4 |]');
+		const plain = await render('M:2/4\nL:1/8\nK:C\ne>d cB | d4 |]');
+		// The same gaps: none after a grace note.
+		expect(count(html, /class="scorewrap-gap"/g)).toBe(count(plain, /class="scorewrap-gap"/g));
+		// The first bar's beams are e>d's and cB's, as without the grace note; the two grace notes are
+		// beamed, but in the drawing of the note they lead to, which doesn't stretch.
+		expect(count(html, /class="scorewrap-beamed"/g)).toBe(
+			count(plain, /class="scorewrap-beamed"/g)
+		);
+	});
+
+	it('writes its styles as physical properties, which a build can’t flatten, and music goes left to right', async () => {
+		const tunes = [CHANGE, 'M:3/4\nL:1/8\nK:G\n(FG A)B c>d |]', 'M:4/4\nL:1/8\nK:C\ncdef gfed |]'];
+		const html = (await Promise.all(tunes.map((abc) => render(abc)))).join('');
+		expect(html).toContain('style="left:');
+		expect(html).not.toMatch(/style="[^"]*(inline|block|inset)/);
+	});
+
 	it('draws a long slur over every piece and gap, and holds the notes only where it’s steep', async () => {
 		const plain = barsOf(await render('M:4/4\nL:1/4\nK:C\nCDEF | GABc | dcBA | G4 |]'));
 		const slurred = barsOf(await render('M:4/4\nL:1/4\nK:C\n(CDEF | GABc | dcBA | G4) |]'));
@@ -132,6 +184,15 @@ describe('a tune, drawn', () => {
 		expect(marked).toContain('>= 60</text>');
 		expect(count(marked, /<ellipse/g)).toBe(1);
 		expect(count(await render(plain), /<ellipse|rotate|scorewrap-E65/g)).toBe(0);
+	});
+
+	it('draws a bar’s staff to its end, not past it, where it would show past the last bar line', async () => {
+		const html = await render(tune);
+		const staff = html.split('-staff">')[1].split('</g></g>')[0];
+		for (const [, from, to] of staff.matchAll(/d="M(-?[\d.]+) [-\d.]+H(-?[\d.]+)"/g)) {
+			expect(Number(from)).toBeLessThan(0);
+			expect(Number(to)).toBe(100);
+		}
 	});
 
 	it('draws every bar line, even where the next bar’s word reaches back past it', async () => {
@@ -179,6 +240,23 @@ describe('a tune, drawn', () => {
 		expect(count(bars[2], /-E262"/g)).toBe(0);
 	});
 
+	it('draws a change of time in its bar, and again, taking no room, at the end of the one before', async () => {
+		const html = await render(CHANGE);
+		const [, music] = html.split('class="scorewrap-bars"');
+		const bars = music.split('class="scorewrap-bar"').slice(1);
+		// The 4 of 4/4: twice in the warning, at the end of the second bar, and twice at the third's start.
+		const [, warning] = bars[1].split('class="scorewrap-warning"');
+		expect(count(warning, /-E084"/g)).toBe(2);
+		const [, , first] = bars[2].split('<svg');
+		expect(count(first, /-E084"/g)).toBe(2);
+		// It goes on past a line's end into a margin as wide as it is.
+		const [width] = warning.match(/width="[^"]*"/)!;
+		const margin = html.match(/class="scorewrap-bars" style="padding-right:([^"]*)"/)![1];
+		expect(width).toBe(`width="${margin}"`);
+		// None for a tune without a change of time.
+		expect(await render(STAVES)).not.toContain('padding-right');
+	});
+
 	it('has the old clef and key beside lines up to a change, and the new after it', async () => {
 		const html = await render(CHANGE);
 		// The column nests: a line's clef is inside a copy of the bars up to the change that ends it.
@@ -189,9 +267,9 @@ describe('a tune, drawn', () => {
 		const now = column.indexOf('-start1"');
 		expect(old).toBeGreaterThan(0);
 		expect(now).toBeGreaterThan(old);
-		// Copies of two bars, then of three, are what measure it.
+		// A copy of the two bars before it is what measures it.
 		const copies = column.split('class="scorewrap-copy"').slice(1);
-		expect(copies.map((c) => count(c, /class="scorewrap-bar"/g))).toEqual([3, 2]);
+		expect(copies.map((c) => count(c, /class="scorewrap-bar"/g))).toEqual([2]);
 	});
 
 	it('keeps a mark in the drawing of its note, however far the line stretches', async () => {
@@ -264,6 +342,16 @@ describe('a tune, drawn', () => {
 		await refuses(start + 'C2 [Q:"Lento"] D2 |]', /part-way/);
 		const voices = 'M:4/4\nL:1/4\n%%score (1 2)\nV:1\nV:2\nK:C\n';
 		await refuses(voices + '[V:1] c4 | [K:clef=bass] C4 |]\n[V:2] C4 | C4 |]', /change clef/);
+	});
+
+	it('refuses a bar longer than its time', async () => {
+		await expect(render('M:3/4\nL:1/4\nK:C\nCDE | CDEF |]')).rejects.toThrow(
+			/bar 2 is longer than its time/
+		);
+		// An upbeat, and the rest of a bar a repeat splits, are short: those are fine.
+		await expect(
+			render('M:2/4\nL:1/8\nK:F\nC | FFAA | c2 c :: d | cBAG | F3 :|')
+		).resolves.toBeTruthy();
 	});
 
 	it('names its classes as asked', async () => {
