@@ -1,0 +1,1159 @@
+import { fromHtml } from 'hast-util-from-html';
+import { toText } from 'hast-util-to-text';
+import { SKIP, visit } from 'unist-util-visit';
+import type { Element, ElementContent, Properties, Text } from 'hast';
+import {
+	endingsIn,
+	findMei,
+	onsetsIn,
+	readAbc,
+	readTempo,
+	startsIn,
+	writeMei,
+	type Ending,
+	type Mei,
+	type Tempo
+} from './abc.js';
+
+// Draws music as SVG in the page: no script and no music font (the symbols are drawn as shapes), in
+// the colour of the text around it. At build time, or on a server.
+//
+// Verovio sets each tune on one long line, which is then cut up so that it wraps like text
+// (scorewrap.css):
+// - each bar is a box, and the boxes wrap. In a bar, each note (or notes of several voices that
+//   overlap) is a drawing of its own, with gaps between that stretch, over staff lines that stretch
+//   too, so lines come out full. They stretch as they're apart, as if the music were drawn wider;
+// - a beamed group is in a box of its own, its beams drawn once and stretched with it, so they stay
+//   straight and at its stems;
+// - a line needs a clef and key at its start, and CSS can't tell which bar starts one. So they're in
+//   a column beside the bars, once for each line there could be, and those not needed are cut off.
+//   Where the clef, key or time changes, the column changes too: see column();
+// - what goes over several of these (ties, slurs, hairpins, an ending's bracket) is drawn over each
+//   piece and gap it covers, so it stretches and wraps with them. Only a slur where it's steep would
+//   show the joins, so the notes there stay together, up to the bar line;
+// Everything is sized in em.
+
+// What the classes it draws with start with, as are the ids of what it defines.
+const CLASS = 'scorewrap-';
+
+// The music's size: this many of Verovio's units to one em. Its staff is 720 high, so 1.6em here.
+const EM = 450;
+// Around a line of music: above, and below the words (their descenders, and the next line).
+const ABOVE = 60;
+const BELOW = 330;
+// The last line may stretch this much; past that it stops short of the edge.
+const MAX_STRETCH = 1.65;
+// The staff's lines, a little thicker than Verovio's 13, which fade at this size.
+const STAFF_LINE = 18;
+// Words are measured in Verovio's own Times and drawn in the page's serif, which runs a little wider.
+const WORD_SIZE = 0.92;
+// The size symbols are drawn at, but for a few, like grace notes.
+const SYMBOL_SIZE = '0.72';
+// An ending's bracket: its line, how far it stops short of the bar at each end, and its number.
+const BRACKET = { line: 18, inset: 30, size: 380, indent: 80, drop: 330 };
+// About how wide a gap is, stretched: for whether a slur is too steep to go over one.
+const GAP = 120;
+// How much the line is taken to stretch, for how much of what goes over a gap (a beam, a slur, a
+// hairpin) is drawn in it: as a share of what's before the gap, which grows that much more.
+const STRETCH = 0.3;
+// How far what goes over a join is drawn past it, so that it leaves no seam.
+const OVERLAP = 20;
+// Two stems further apart than this, held together, can't both stay at a beam that stretches.
+const STEMS_APART = 120;
+// Steeper than this, a slur doesn't go over a gap.
+const STEEP = 1 / 4;
+// The room at the start of a bar for the end of a tie from the last one, in case it starts a line.
+const TIE_ROOM = 120;
+// The note in a metronome mark: its size, the space around it, and how far its middle is above the line.
+const BEAT = { size: 0.6, space: 110, rise: 55, height: 700 };
+// How far a spread chord's line reaches left of where Verovio says it is, and the width of the sign
+// that lets the pedal go.
+const SPREAD = 150;
+const PEDAL_UP = 310;
+// How far a finger moves away from a stem that goes past it.
+const FINGER = 45;
+
+// How close the notes are, and in a tune with words, which need more room.
+const SPACING = { notes: 0.2, words: 0.25 };
+
+type Toolkit = import('verovio/esm').VerovioToolkit;
+let toolkit: Promise<Toolkit> | undefined;
+
+// Loaded only when a page has music.
+function loadToolkit(): Promise<Toolkit> {
+	toolkit ??= (async () => {
+		const { default: createModule } = await import('verovio/wasm');
+		const { VerovioToolkit } = await import('verovio/esm');
+		const module = await createModule();
+		module.cwrap('enableLog', null, ['number'])(0);
+		const tk = new VerovioToolkit(module);
+		tk.setOptions({
+			adjustPageWidth: true,
+			adjustPageHeight: true,
+			pageHeight: 60000,
+			noJustification: true,
+			pageMarginTop: 0,
+			pageMarginBottom: 0,
+			pageMarginLeft: 0,
+			pageMarginRight: 0,
+			header: 'none',
+			footer: 'none',
+			svgViewBox: true,
+			// As close as it reads well; the gaps open up from there.
+			spacingNonLinear: 0.6,
+			lyricWordSpace: 2.4,
+			lyricSize: 4,
+			// Which note each of these is on.
+			svgAdditionalAttribute: [
+				'arpeg',
+				'dynam',
+				'fermata',
+				'fing',
+				'harm',
+				'mordent',
+				'pedal',
+				'repeatMark',
+				'slur',
+				'tie',
+				'trill',
+				'turn'
+			]
+				.map((mark) => `${mark}@startid`)
+				.concat('slur@endid', 'tie@endid')
+		});
+		return tk;
+	})();
+	return toolkit;
+}
+
+const isElement = (n: ElementContent): n is Element => n.type === 'element';
+/** Every element of one kind, at any depth. */
+function findAll(root: Element, kind: string): Element[] {
+	const found: Element[] = [];
+	visit(root, 'element', (e) => {
+		if (isKind(e, kind)) found.push(e);
+	});
+	return found;
+}
+const findNote = (node: Element, id: string): Element[] =>
+	node.properties.id === id ? [node] : elementsOf(node).flatMap((e) => findNote(e, id));
+const hasId = (node: Element, id: string): boolean =>
+	node.properties.id === id || elementsOf(node).some((e) => hasId(e, id));
+const elementsOf = (n: Element) => n.children.filter(isElement);
+const classesOf = (n: Element) => ([] as unknown[]).concat(n.properties.className ?? []).join(' ');
+const isKind = (n: Element, ...names: string[]) =>
+	names.some((name) => classesOf(n).split(' ').includes(name));
+const el = (tagName: string, properties: Properties, children: ElementContent[] = []): Element => ({
+	type: 'element',
+	tagName,
+	properties,
+	children
+});
+const em = (units: number) => `${Math.round((units / EM) * 1000) / 1000}em`;
+
+/** The shapes of the symbols, by their codes, and those the page uses, at each size, by their ids. */
+interface Symbols {
+	shapes: Map<string, string>;
+	used: Map<string, Element>;
+}
+
+/** A symbol where it's used. It's defined, at its size, once in the page. */
+function symbolAt({ xLinkHref, transform }: Properties, { shapes, used }: Symbols): Element {
+	const code = String(xLinkHref).slice(1).split('-')[0];
+	const [x, y, size] = String(transform).match(/-?[\d.]+/g)!;
+	const id = `scorewrap-${code}${size === SYMBOL_SIZE ? '' : `-${size.replace('.', '')}`}`;
+	if (!used.has(id)) {
+		const transform = `scale(${size},-${size})`;
+		used.set(id, el('path', { id, transform, d: shapes.get(code)! }));
+	}
+	return el('use', { xLinkHref: `#${id}`, x, y });
+}
+
+/** Moves a drawing. In place, with whole numbers: notes that look the same are then written the same. */
+function move(node: Element, dx: number, dy: number): Element {
+	const p = node.properties;
+	const by = (n: string, d: number) => String(Math.round(Number(n) + d));
+	/** Numbers that go x, y, x, y. */
+	const pairs = (list: string) => {
+		let i = 0;
+		return list.replace(/-?[\d.]+/g, (n) => by(n, i++ % 2 ? dy : dx));
+	};
+	for (const name of ['x', 'cx']) if (name in p) p[name] = by(String(p[name]), dx);
+	for (const name of ['y', 'cy']) if (name in p) p[name] = by(String(p[name]), dy);
+	if (p.points) p.points = pairs(String(p.points));
+	if (p.d)
+		p.d = String(p.d)
+			.replace(/([A-Z])([^A-Z]*)/g, (_, command: string, list: string) => {
+				if (command === 'H') return `H${by(list, dx)}`;
+				if (command === 'V') return `V${by(list, dy)}`;
+				return command + pairs(list.trim());
+			})
+			.trim();
+	if (p.transform)
+		p.transform = String(p.transform).replace(
+			/translate\(([^)]*)\)/,
+			(_, at) => `translate(${pairs(at)})`
+		);
+	// What's turned is turned around its own place.
+	if (/^rotate/.test(String(p.transform)))
+		p.transform = String(p.transform).replace(/ (.*)\)/, (_, at) => ` ${pairs(at)})`);
+	if (!/translate/.test(String(p.transform)))
+		elementsOf(node).forEach((child) => move(child, dx, dy));
+	return node;
+}
+
+/**
+ * Where each note, chord and rest is in the words (its bar, voice, and place: "3.1.2"), and what it
+ * is; and which bar each clef, key and time is for. By their ids in the drawing.
+ */
+type Labels = Map<string, { at: string; said: string } | { sign: string }>;
+
+/**
+ * Verovio's drawing without what only an editor needs: its ids, classes and groups. But what's
+ * labelled is kept together, and labelled.
+ */
+function tidy(nodes: ElementContent[], symbols: Symbols, labels?: Labels): ElementContent[] {
+	return nodes.filter(isElement).flatMap((node): ElementContent[] => {
+		const { tagName, properties: p } = node;
+		const label = labels?.get(String(p.id));
+		if (label) {
+			const children = tidy([{ ...node, properties: { ...p, id: undefined } }], symbols, labels);
+			const data =
+				'sign' in label ? { dataSign: label.sign } : { dataAt: label.at, dataSaid: label.said };
+			return [el('g', data, children)];
+		}
+
+		// A word: one line of text in nested <tspan>s, each with its own size.
+		if (tagName === 'text') {
+			const word = toText(node).trim();
+			let size = 0;
+			visit(node, 'element', (e) => {
+				size = parseFloat(String(e.properties.fontSize ?? '')) || size;
+			});
+			const { x, y, textAnchor } = p;
+			const fontSize = String(Math.round(size * WORD_SIZE));
+			const text: Text = { type: 'text', value: word };
+			return word ? [el('text', { x, y, textAnchor, fontSize, stroke: 'none' }, [text])] : [];
+		}
+
+		const properties = Object.fromEntries(
+			Object.entries(p).filter(([k]) => k !== 'id' && k !== 'className' && !k.startsWith('data'))
+		);
+		if (tagName === 'use') return [symbolAt(p, symbols)];
+		const children = tidy(node.children, symbols, labels);
+		if (tagName === 'g' && !properties.transform) return children;
+		return [el(tagName, properties, children)];
+	});
+}
+
+/** Where a drawing starts and ends, across; words only count for where they start. */
+function reach(node: Element, skip?: (e: Element) => boolean): [number, number] {
+	let left = Infinity;
+	let right = -Infinity;
+	visit(node, 'element', (e) => {
+		if (skip?.(e)) return SKIP;
+		const p = e.properties;
+		const xs: number[] = [];
+		if (e.tagName === 'use') xs.push(parseFloat(String(p.transform).replace('translate(', '')));
+		else if (e.tagName === 'ellipse')
+			xs.push(Number(p.cx) - Number(p.rx), Number(p.cx) + Number(p.rx));
+		else if (e.tagName === 'rect') xs.push(Number(p.x), Number(p.x) + Number(p.width));
+		else if (e.tagName === 'path' || e.tagName === 'polygon') {
+			const numbers = String(p.d ?? p.points).match(/-?[\d.]+/g) ?? [];
+			xs.push(...numbers.filter((_, i) => i % 2 === 0).map(Number));
+		} else if (e.tagName === 'text' && p.textAnchor !== 'middle')
+			left = Math.min(left, Number(p.x));
+		left = Math.min(left, ...xs);
+		right = Math.max(right, ...xs);
+	});
+	return [left, right];
+}
+
+/** A stretch of the line, drawn whole: a note, a beamed group, a bar line. */
+interface Piece {
+	bar: number;
+	kind: 'note' | 'sign' | 'barline';
+	from: number;
+	nodes: Element[];
+	/** When it starts, in its bar. */
+	onset?: number;
+}
+
+/** What's at the start of a line from one bar on: its clefs and keys, and where they end. */
+interface Start {
+	bar: number;
+	drawing: Element;
+}
+
+/** The hyphens after a syllable, taken out of its note to sit midway to the next one. */
+function takeHyphens(item: Element, before: number): Element[] {
+	const [, right] = reach(item);
+	const isAfter = (e: ElementContent) =>
+		e.type === 'element' &&
+		e.tagName === 'text' &&
+		e.properties.textAnchor === 'middle' &&
+		toText(e).trim() === '-' &&
+		Number(e.properties.x) > right &&
+		Number(e.properties.x) + 15 < before;
+	const found: Element[] = [];
+	visit(item, 'element', (e) => {
+		found.push(...(e.children.filter(isAfter) as Element[]));
+		e.children = e.children.filter((child) => !isAfter(child));
+	});
+	return found;
+}
+
+/** What goes over several notes: a tie, a slur, a hairpin. `draw` draws a part of it, in fractions, from x to x. */
+interface Span {
+	left: number;
+	right: number;
+	draw: (part: [number, number], from: number, to: number) => Element;
+	/** Whether it's too steep, at one place in the line, for a gap. */
+	isSteep?: (x: number) => boolean;
+	isTie?: boolean;
+}
+
+const isPolygon = (node: ElementContent) => node.type === 'element' && node.tagName === 'polygon';
+const numbersIn = (value: unknown) => (String(value).match(/-?[\d.]+/g) ?? []).map(Number);
+const line = (d: string) => el('path', { d, fill: 'none', strokeWidth: String(BRACKET.line) });
+const point = (x: number, y: number) => `${Math.round(x)} ${Math.round(y)}`;
+
+/** A beamed group: its beams, its notes, and where each note's stem is (or a rest starts). */
+interface Beamed {
+	beams: Element[];
+	notes: Element[];
+	stems: number[];
+}
+
+function readBeams(beam: Element): Beamed {
+	const notes = elementsOf(beam).filter((n) => !isPolygon(n));
+	const stems = notes.map((note) => {
+		const [stem] = findAll(note, 'stem').flatMap(elementsOf);
+		return stem ? numbersIn(stem.properties.d)[0] : reach(note)[0];
+	});
+	return { beams: elementsOf(beam).filter(isPolygon), notes, stems };
+}
+
+function readHairpin(hairpin: Element): Span {
+	const [x, y0, tip, y, , y1] = numbersIn(elementsOf(hairpin)[0].properties.points);
+	const wide = Math.abs(y1 - y0) / 2;
+	const opens = tip < x;
+	return {
+		left: Math.min(x, tip),
+		right: Math.max(x, tip),
+		draw([t0, t1], from, to) {
+			const [open0, open1] = [t0, t1].map((t) => wide * (opens ? t : 1 - t));
+			// Each line on from the last: at the point, they're one.
+			const [near, far] = opens ? [from, to] : [to, from];
+			const [small, big] = opens ? [open0, open1] : [open1, open0];
+			return line(
+				`M${point(far, y - big)}L${point(near, y - small)}` +
+					`${small ? 'M' : 'L'}${point(near, y + small)}L${point(far, y + big)}`
+			);
+		}
+	};
+}
+
+type Curve = [number, number][];
+/** The part of a Bézier curve between two places along it. */
+function slice(curve: Curve, u0: number, u1: number): Curve {
+	const split = (points: Curve, u: number): [Curve, Curve] => {
+		const [first, last]: [Curve, Curve] = [[], []];
+		for (let left = points; left.length;) {
+			first.push(left[0]);
+			last.unshift(left.at(-1)!);
+			left = left
+				.slice(1)
+				.map(([x, y], i) => [left[i][0] + (x - left[i][0]) * u, left[i][1] + (y - left[i][1]) * u]);
+		}
+		return [first, last];
+	};
+	const [, after] = split(curve, u0);
+	return split(after, u0 < 1 ? (u1 - u0) / (1 - u0) : 0)[0];
+}
+
+/** A tie or slur, from one place to another: two curves, there and back. */
+function readSlur(slur: Element, left: number, right: number): Span {
+	const { d, ...drawn } = elementsOf(slur)[0].properties;
+	const n = numbersIn(d);
+	const points = Array.from({ length: 7 }, (_, i): [number, number] => [n[i * 2], n[i * 2 + 1]]);
+	const sides: Curve[] = [points.slice(0, 4), points.slice(3).reverse()];
+	const [start, end] = [points[0][0], points[3][0]];
+	/** How far along a side the curve has gone, a part of the way across. */
+	const along = (side: Curve, part: number) => {
+		if (part <= 0 || part >= 1) return part <= 0 ? 0 : 1;
+		let [low, high] = [0, 1];
+		for (let i = 0; i < 24; i++) {
+			const middle = (low + high) / 2;
+			if (slice(side, 0, middle)[3][0] < start + (end - start) * part) low = middle;
+			else high = middle;
+		}
+		return low;
+	};
+	const heightAt = (x: number) =>
+		slice(sides[0], 0, along(sides[0], (x - start) / (end - start)))[3][1];
+	return {
+		left,
+		right,
+		isSteep: (x) => Math.abs(heightAt(x + GAP / 2) - heightAt(x - GAP / 2)) > STEEP * GAP,
+		isTie: isKind(slur, 'tie'),
+		draw([t0, t1], from, to) {
+			const x0 = start + (end - start) * t0;
+			const scale = (to - from) / ((end - start) * (t1 - t0));
+			const [there, back] = sides.map((side) => {
+				const [u0, u1] = [along(side, t0), along(side, t1)];
+				return slice(side, u0, u1).map(([x, y]) => point(from + (x - x0) * scale, y));
+			});
+			const [a, b, c, e] = back;
+			return el('path', {
+				...drawn,
+				d: `M${there[0]}C${there.slice(1).join(' ')}L${e}C${c} ${b} ${a}Z`
+			});
+		}
+	};
+}
+
+/** The note a mark is on, by its id. */
+const startOf = (mark: Element) => String(mark.properties.dataStartid ?? '').replace('#', '');
+const endOfMark = (mark: Element) => String(mark.properties.dataEndid ?? '').replace('#', '');
+
+/** A metronome mark's note, drawn, and how wide the words before it are. */
+interface Beat extends Tempo {
+	width: number;
+	note: Element[];
+}
+
+/** A tempo with its metronome mark: the words, the note, and how many a minute. */
+function withBeat(tempo: Element, { words, beat, width, note }: Beat): Element {
+	const [text] = elementsOf(tempo);
+	const [x, y] = [Number(text.properties.x), Number(text.properties.y)];
+	let fontSize: unknown;
+	visit(text, 'element', (e) => {
+		fontSize = e.properties.fontSize ?? fontSize;
+	});
+	const say = (value: string, x: number) =>
+		el('text', { x: String(x), y: String(y) }, [
+			el('tspan', { fontSize: String(fontSize) }, [{ type: 'text', value }])
+		]);
+	const at = words ? x + width + BEAT.space : x;
+	const [, right] = reach(el('g', {}, note));
+	// A symbol only counts for where it starts, and a dot or a stem for all of it.
+	const end = at + Math.max(right, 220) * BEAT.size + BEAT.space;
+	const transform = `translate(${Math.round(at)}, ${y - BEAT.rise}) scale(${BEAT.size})`;
+	return el('g', {}, [
+		...(words ? [say(words, x)] : []),
+		el('g', { transform }, note),
+		say(`= ${beat!.perMinute}`, Math.round(end))
+	]);
+}
+
+/** One line of Verovio's, cut up. */
+function cut(
+	drawing: Element,
+	prefix: string,
+	symbols: Symbols,
+	starts: Start[],
+	endings: Ending[],
+	onsets: Map<string, number>,
+	beats: Map<string, Beat>,
+	labels: Labels = new Map()
+): Element {
+	const [, , width, height] = String(drawing.properties.viewBox).split(' ').map(Number);
+	const measures = findAll(drawing, 'measure');
+	// What joins the staves at the start: a line, and a brace.
+	const [system] = findAll(drawing, 'system');
+	const brace = elementsOf(system).filter((e) => e.tagName === 'path' || isKind(e, 'grpSym'));
+	const start = Math.min(0, ...brace.map((e) => reach(e)[0]));
+
+	// The line in pieces, each running to where the next begins.
+	const pieces: Piece[] = [];
+	const joins: { node: Element; bar: number }[] = [];
+	const across: Span[] = [];
+	const beamed: Beamed[] = [];
+	const ledgers: Element[] = [];
+	const times = new Map<number, Piece>();
+	const staff: Element[] = [];
+	/** When a note, or the first of a group, starts. */
+	const onsetOf = (node: Element): number | undefined =>
+		onsets.get(String(node.properties.id)) ??
+		elementsOf(node)
+			.map(onsetOf)
+			.find((at) => at !== undefined);
+	let clefEnd = 0;
+	for (const [bar, measure] of measures.entries()) {
+		const items: Piece[] = [];
+		const spread = elementsOf(measure).filter((e) => isKind(e, 'arpeg'));
+		const add = (kind: Piece['kind'], node: Element, space = 40, onset?: number) => {
+			const before = spread.find((e) => hasId(node, startOf(e)));
+			const left = Math.min(reach(node)[0], before ? reach(before)[0] - SPREAD : Infinity);
+			const from = left - space;
+			if (Number.isFinite(from)) items.push({ bar, kind, from, nodes: [node], onset });
+		};
+		for (const part of findAll(measure, 'staff')) {
+			for (const e of elementsOf(part)) {
+				if (e.tagName === 'path') {
+					if (bar === 0) staff.push(e);
+				} else if (isKind(e, 'ledgerLines')) ledgers.push(...elementsOf(e));
+				else if (isKind(e, 'layer'))
+					for (const note of elementsOf(e)) {
+						// A beamed group's notes are each a piece, with the beams over them.
+						const isBeamed = isKind(note, 'beam') && note.children.some(isPolygon);
+						if (isBeamed) beamed.push(readBeams(note));
+						for (const one of isBeamed ? elementsOf(note).filter((n) => !isPolygon(n)) : [note]) {
+							// A clef that ends a bar is for the next.
+							const isNext = one === elementsOf(e).at(-1);
+							if (isKind(one, 'clef'))
+								labels.set(String(one.properties.id), { sign: String(isNext ? bar + 1 : bar) });
+							add(isKind(one, 'clef') ? 'sign' : 'note', one, 40, onsetOf(one));
+						}
+					}
+				// Those of the first line are in the column.
+				else if (bar === 0 && isKind(e, 'clef', 'keySig')) continue;
+				else if (isKind(e, 'clef', 'keySig', 'meterSig')) {
+					labels.set(String(e.properties.id), { sign: String(bar) });
+					add('sign', e);
+				}
+			}
+		}
+		const lastNote = Math.max(0, ...items.filter((i) => i.kind === 'note').map((i) => i.from));
+		for (const e of elementsOf(measure)) {
+			// A repeat's bar line can start the bar; it's a sign there.
+			if (isKind(e, 'barLine')) {
+				if (reach(e)[0] > lastNote) add('barline', e, 27);
+				else add('sign', e);
+			} else if (isKind(e, 'hairpin')) {
+				across.push(readHairpin(e));
+			} else if (!isKind(e, 'staff')) joins.push({ node: e, bar });
+		}
+		items.sort((a, b) => a.from - b.from);
+		// What starts together, in several voices or staves, is one piece, even if it's drawn side by side
+		// for want of room.
+		const together: Piece[] = [];
+		for (const item of items) {
+			const last = together.at(-1);
+			const isTogether =
+				last?.kind === item.kind &&
+				(item.from - last.from < 60 || (item.onset !== undefined && item.onset === last.onset));
+			if (isTogether) last.nodes.push(...item.nodes);
+			else together.push(item);
+		}
+		if (bar === 0) clefEnd = together[0]?.from ?? 0;
+		else if (together.length && pieces.length) {
+			// A bar begins where its staff does, just after the last one's bar line, even if a word reaches
+			// back past it.
+			const lines = findAll(measure, 'staff').flatMap(elementsOf);
+			together[0].from = reach(lines[0])[0];
+			// A change is shown at the end of the bar before, so that it ends the line if this bar wraps.
+			const isChange = (i: Piece) => i.nodes.every((e) => isKind(e, 'keySig', 'meterSig'));
+			const shown = together.slice(
+				0,
+				together.findIndex((i) => !isChange(i))
+			);
+			for (const sign of shown) sign.bar = bar - 1;
+			const time = shown.find((i) => isKind(i.nodes[0], 'meterSig'));
+			if (time) times.set(bar, time);
+		}
+		pieces.push(...together);
+	}
+	const endOf = (i: number) => pieces[i + 1]?.from ?? width;
+	const pieceAt = (x: number) =>
+		Math.max(
+			0,
+			pieces.findIndex((_, i) => endOf(i) > x)
+		);
+
+	// Marks belong to the piece they start in.
+	const held = new Set<number>();
+	const holding = new Map(pieces.map((p) => [p, [...p.nodes]]));
+	let top = -ABOVE;
+	for (const { node: join, bar } of joins) {
+		let [left, right] = reach(join);
+		// Words centred on a note.
+		if (left === Infinity)
+			visit(join, 'element', (e) => {
+				if (e.tagName === 'text') left = right = Number(e.properties.x);
+			});
+		if (!Number.isFinite(left)) continue;
+		const note = startOf(join);
+		const pieceOf = (id: string) => pieces.find((p) => p.nodes.some((n) => hasId(n, id)));
+		let on = note ? pieceOf(note) : undefined;
+		if (isKind(join, 'slur', 'tie')) {
+			// From in the one piece to in the other, so that it goes over the gaps between.
+			const last = pieceOf(endOfMark(join));
+			const from = on ? Math.min(left, endOf(pieces.indexOf(on)) - 1) : left;
+			across.push(readSlur(join, from, last ? Math.max(right, last.from + 1) : right));
+			continue;
+		}
+		// The pedal is let go just before a note, and any new pedal there; or before a bar line, so that at
+		// the start of a line it's at the end of the one before.
+		if (isKind(join, 'pedal') && JSON.stringify(join).includes('#E655')) {
+			const first = pieces.find((p) => p.bar === bar && p.kind === 'note');
+			const before = !on ? bar : on === first && bar ? bar - 1 : null;
+			const again = joins.find(
+				(j) => j.node !== join && note && startOf(j.node) === note && isKind(j.node, 'pedal')
+			);
+			if (before !== null)
+				on = pieces.findLast((p) => p.bar === before && p.kind === 'barline') ?? on;
+			const at =
+				before === null && again
+					? Math.min(reach(again.node)[0], on?.from ?? Infinity)
+					: on && on.from;
+			if (at) move(join, at - PEDAL_UP - left, 0);
+		}
+		if (isKind(join, 'fing') && on) {
+			const [stem] = on.nodes.flatMap((n) => findNote(n, note)).flatMap((n) => findAll(n, 'stem'));
+			const [path] = stem ? elementsOf(stem) : [];
+			const [x, y0, , y1] = (String(path?.properties.d).match(/-?[\d.]+/g) ?? []).map(Number);
+			const y = Number(elementsOf(join)[0].properties.y);
+			const isPast = path && Math.min(y0, y1) < y && Math.max(y0, y1) > y - 250;
+			if (isPast) move(join, x > left ? -FINGER : FINGER, 0);
+		}
+		const beat = isKind(join, 'tempo') && beats.get(toText(join).trim());
+		holding.get(on || pieces[pieceAt(left)])!.push(beat ? withBeat(join, beat) : join);
+		if (beat)
+			top = Math.min(
+				top,
+				Number(elementsOf(join)[0].properties.y) - BEAT.rise - BEAT.height * BEAT.size
+			);
+	}
+	for (const ledger of ledgers) {
+		const [left, right] = reach(ledger);
+		holding.get(pieces[pieceAt((left + right) / 2)])!.push(ledger);
+	}
+	// A note that others start beside, or the line after a syllable held over several notes, holds its
+	// piece to those it reaches. Not its flag or dots: they stay by it, however far the next moves.
+	const isLoose = (e: Element) => isKind(e, 'flag', 'dots');
+	pieces.forEach((piece, at) => {
+		const right = Math.max(...piece.nodes.map((node) => reach(node, isLoose)[1]));
+		for (let i = at + 1; i < pieces.length && pieces[i].from < right - 60; i++)
+			if (pieces[i].from > piece.from + 60) held.add(i);
+	});
+
+	// So does the steep part of a slur, as far as the bar line. Not a tie's: it's short enough not to
+	// show the join.
+	for (const { left, right, isSteep } of across.filter((span) => !span.isTie))
+		pieces.forEach((p, i) => {
+			if (i && p.bar === pieces[i - 1].bar && p.from > left && p.from < right && isSteep?.(p.from))
+				held.add(i);
+		});
+
+	const tall = height - top + BELOW;
+	// Each piece is drawn from its own left edge, and from the top line of the staff.
+	const [, line0] = String(staff[0].properties.d)
+		.match(/-?[\d.]+/g)!
+		.map(Number);
+	const box = (width: number) =>
+		`0 ${Math.round(top - line0)} ${Math.round(width)} ${Math.round(tall)}`;
+	const draw = (from: number, to: number, nodes: Element[], added: Element[] = []) =>
+		el(
+			'svg',
+			{ viewBox: box(to - from), width: em(to - from), height: em(tall) },
+			[...(tidy(nodes, symbols, labels) as Element[]), ...added].map((node) =>
+				move(node, -from, -line0)
+			)
+		);
+	const staffLines = (from: number, to: number) =>
+		el(
+			'g',
+			{ className: ['scorewrap-lines'] },
+			staff.map((line) => {
+				const y = String(line.properties.d).match(/-?[\d.]+/g)![1];
+				return el('path', { d: `M${from} ${y}H${to}`, strokeWidth: String(STAFF_LINE) });
+			})
+		);
+	// The staff's lines, over any width; a little too long, so neighbours leave no seam.
+	const stretched = (nodes: Element[]) =>
+		el(
+			'svg',
+			{
+				className: ['scorewrap-staff'],
+				viewBox: box(100),
+				height: em(tall),
+				preserveAspectRatio: 'none'
+			},
+			nodes
+		);
+	// What's drawn again and again is defined once, and used.
+	const shared: Element[] = [];
+	const share = (name: string, nodes: Element[]) => {
+		const id = `${prefix}${name}`;
+		shared.push(el('g', { id }, nodes));
+		return () => el('use', { xLinkHref: `#${id}` });
+	};
+	const staffOf = share('staff', [move(staffLines(-1, 101), 0, -line0)]);
+	const lines = () => stretched([staffOf()]);
+	// The gaps that stretch, and the room for a change of time, each with how much of a span is in it.
+	const gaps = new Map<number, number>();
+	// Added up once they're all known, in order, so that a place is found by halving.
+	let sums: { at: number[]; before: number[] } | undefined;
+	const along = (x: number, past = false) => {
+		if (!sums) {
+			const sorted = [...gaps].sort(([a], [b]) => a - b);
+			let sum = 0;
+			sums = { at: sorted.map(([at]) => at), before: [0] };
+			for (const [, share] of sorted) sums.before.push((sum += share));
+		}
+		// How many gaps are before x, or at it too.
+		let [low, high] = [0, sums.at.length];
+		while (low < high) {
+			const mid = (low + high) >> 1;
+			if (sums.at[mid] < x || (past && sums.at[mid] === x)) low = mid + 1;
+			else high = mid;
+		}
+		return x + sums.before[low];
+	};
+	/** How far along a span a place in the line is, before or past any gap there. */
+	const partOf = ({ left, right }: Span, x: number, past = false) =>
+		(along(x, past) - along(left, true)) / (along(right) - along(left, true));
+	/** What a stretch of the line has of the spans on it. */
+	const spansOver = (from: number, to: number): Element[] =>
+		across
+			.filter(({ left, right }) => left < to && right > from)
+			.map((span) => {
+				const start = Math.max(span.left, from - OVERLAP);
+				const end = Math.min(span.right, to + OVERLAP);
+				const [t0, t1] = [Math.max(start, from), Math.min(end, to)];
+				const [part0, part1] = [partOf(span, t0, true), partOf(span, t1)];
+				// Past a join, it goes on the same way.
+				const slope = (part1 - part0) / (t1 - t0 || 1);
+				return span.draw(
+					[Math.max(0, part0 - slope * (t0 - start)), Math.min(1, part1 + slope * (end - t1))],
+					start,
+					end
+				);
+			});
+	/** The brackets and spans that go on over one place in the line, drawn this wide. */
+	const goingOn = (at: number, from: number, to: number): Element[] => {
+		const isOver = ({ left, right }: { left: number; right: number }) => left < at && right > at;
+		return [
+			...brackets.filter(isOver).map(({ y }) => line(`M${from} ${y}H${to}`)),
+			...across
+				.filter(isOver)
+				.map((span) => span.draw([partOf(span, at), partOf(span, at, true)], from, to))
+		];
+	};
+	/**
+	 * A gap that stretches, at one place in the line, with any hyphens halfway along. It grows as what's
+	 * before it is wide, as if that stretched: a long note gets more room than a short one.
+	 */
+	const gap = (at: number, grow: number, hyphens: Element[]) => {
+		const drawn = goingOn(at, -1, 101).map((e) => stretched([move(e, 0, -line0)]));
+		if (hyphens.length) {
+			const middle = draw(at, at + 45, hyphens);
+			middle.properties.className = ['scorewrap-hyphen'];
+			// Sized by its height: rounding so small a width would shrink it.
+			middle.properties.preserveAspectRatio = 'xMinYMin slice';
+			drawn.push(middle);
+		}
+		return el('span', { className: ['scorewrap-gap'], style: `flex-grow:${grow}` }, drawn);
+	};
+	/** Where the next note's head is, past any accidental or clef; or the bar line before it. */
+	const headAfter = (i: number): number => {
+		const next = pieces[i + 1];
+		if (next.kind === 'sign' && pieces[i + 2]?.bar === next.bar) return headAfter(i + 1);
+		const heads = next.nodes.flatMap((n) => findAll(n, 'notehead')).map((h) => reach(h)[0]);
+		return heads.length ? Math.min(...heads) : next.from;
+	};
+
+	// The clefs and keys, moved to this drawing's staves. Naturals that cancel a key aren't repeated.
+	let room = clefEnd;
+	const besides = starts.map((from) => {
+		const [measure] = findAll(from.drawing, 'measure');
+		const lineAt = (line: Element) => Number(String(line.properties.d).match(/-?[\d.]+/g)![1]);
+		const [time] = findAll(measure, 'meterSig');
+		room = Math.max(room, reach(time)[0] - 40);
+		const nodes = findAll(measure, 'staff').map((part, s) => {
+			const top = elementsOf(part).find((e) => e.tagName === 'path')!;
+			const move = lineAt(staff[s * 5]) - lineAt(top);
+			const signs = elementsOf(part).filter((e) => isKind(e, 'clef', 'keySig'));
+			return move ? el('g', { transform: `translate(0, ${move})` }, signs) : el('g', {}, signs);
+		});
+		return { bar: from.bar, nodes: [...brace, ...nodes] };
+	});
+	const changes = [...new Set([...besides.slice(1).map((b) => b.bar), ...times.keys()])].sort(
+		(a, b) => a - b
+	);
+
+	// The brackets: from where their first bar starts to its last one's bar line.
+	const brackets = endings.map(({ n, from, to, closed }, i) => {
+		const lines = findAll(findAll(drawing, 'ending')[i], 'voltaBracket')[0];
+		const [, y] = String(elementsOf(lines).find((e) => e.tagName === 'path')!.properties.d)
+			.match(/-?[\d.]+/g)!
+			.map(Number);
+		const last = pieces.findLastIndex((p) => p.bar === to && p.kind === 'barline');
+		return {
+			label: `${n.replace(/-/g, '–').replace(/,/g, ', ')}.`,
+			y,
+			left: pieces.find((p) => p.bar === from)!.from + BRACKET.inset,
+			right: endOf(last) - BRACKET.inset,
+			closed
+		};
+	});
+	/** What a stretch of the line has of the brackets over it. */
+	const bracketsOver = (from: number, to: number): Element[] =>
+		brackets
+			.filter(({ left, right }) => left < to && right > from)
+			.flatMap(({ label, y, left, right, closed }) => {
+				const starts = left >= from;
+				const ends = right <= to;
+				const hook = y + BRACKET.drop;
+				// A little too long where it goes on, so neighbours leave no seam.
+				const d = `${starts ? `M${left} ${hook}V${y}` : `M${from - OVERLAP} ${y}`}H${ends ? right : to + OVERLAP}`;
+				const [x, y1, fontSize] = [left + BRACKET.indent, hook, BRACKET.size].map(String);
+				return [
+					line(ends && closed ? `${d}V${hook}` : d),
+					...(starts
+						? [el('text', { x, y: y1, fontSize, stroke: 'none' }, [{ type: 'text', value: label }])]
+						: [])
+				];
+			});
+
+	const bars: Element[] = [];
+	const widths: number[] = [];
+	// The box each of the tune's bars is in: bars that a tie joins share one.
+	const boxOf: number[] = [];
+	// A line that starts with a change of time shows it, from the column, in room its first bar leaves.
+	const widthOf = (sign: Piece) => endOf(pieces.indexOf(sign)) - sign.from;
+	const blank = (width: number) => el('svg', { width: em(width), height: em(tall) });
+	let children: Element[] = [lines()];
+	let wide = 0;
+	let barGrows = 0;
+	// Each beamed group over several runs is drawn in a box, its beams stretched as the box is: its gaps
+	// grow as its stems are apart, so each stem stays at the beam. Groups that share a run share a box.
+	// Two stems far apart in one run would come off the beam, so such groups are held together instead;
+	// as is one over a bar line, and one in a single run. Those are drawn in their run.
+	const pieceOf = new Map(pieces.flatMap((p, i) => p.nodes.map((node) => [node, i] as const)));
+	const groups = beamed
+		.map((group) => {
+			const at = group.notes.map((note) => pieceOf.get(note)!);
+			return { ...group, at, first: Math.min(...at), last: Math.max(...at) };
+		})
+		.sort((a, b) => a.first - b.first);
+	const rigid = new Set(groups.filter((g) => pieces[g.first].bar !== pieces[g.last].bar));
+	const hold = (group: (typeof groups)[number]) => {
+		rigid.add(group);
+		for (let i = group.first + 1; i <= group.last; i++) held.add(i);
+	};
+	rigid.forEach(hold);
+	interface Box {
+		from: number;
+		to: number;
+		groups: typeof groups;
+		/** Where each run with stems is, for the beams: at its stems. */
+		at: Map<number, number>;
+	}
+	let runs: { i: number; next: number }[] = [];
+	let runOf = new Map<number, number>();
+	let boxes: Box[] = [];
+	for (let again = true; again;) {
+		runs = [];
+		for (let i = 0; i < pieces.length; i = runs.at(-1)!.next) {
+			let next = i + 1;
+			while (held.has(next)) next++;
+			runs.push({ i, next });
+		}
+		runOf = new Map(
+			runs.flatMap(({ i, next }, n) => pieces.slice(i, next).map((_, k) => [i + k, n] as const))
+		);
+		boxes = [];
+		for (const group of groups) {
+			const [from, to] = [runOf.get(group.first)!, runOf.get(group.last)!];
+			if (rigid.has(group) || from === to) continue;
+			const last = boxes.at(-1);
+			if (last && from <= last.to) {
+				last.to = Math.max(last.to, to);
+				last.groups.push(group);
+			} else boxes.push({ from, to, groups: [group], at: new Map() });
+		}
+		again = false;
+		for (const box of boxes) {
+			const stems = new Map<number, number[]>();
+			for (const group of box.groups)
+				group.at.forEach((piece, n) => {
+					const run = runOf.get(piece)!;
+					stems.set(run, [...(stems.get(run) ?? []), group.stems[n]]);
+				});
+			const isApart = [...stems.values()].some(
+				(xs) => Math.max(...xs) - Math.min(...xs) > STEMS_APART
+			);
+			if (isApart) {
+				box.groups.forEach(hold);
+				again = true;
+			}
+			for (const [run, xs] of stems) box.at.set(run, xs.reduce((a, b) => a + b) / xs.length);
+		}
+	}
+	for (const group of groups)
+		if (!boxes.some((box) => box.groups.includes(group)))
+			holding.get(pieces[group.first])!.push(...group.beams);
+	const boxAt = new Map(boxes.map((box) => [box.from, box]));
+	/** How much each gap grows as the line stretches: as what's before it is wide, or its stems apart. */
+	const grows = new Map<number, number>();
+	let inBox: Box | undefined;
+	for (const [n, { i, next }] of runs.entries()) {
+		inBox = boxAt.get(n) ?? (inBox && n <= inBox.to ? inBox : undefined);
+		const [last, after] = [pieces[next - 1], pieces[next]];
+		if (after?.bar === last.bar && last.kind === 'note') {
+			// A run without a stem of the group's is taken where it starts.
+			const at = (run: number) => inBox?.at.get(run) ?? pieces[runs[run].i].from;
+			const grow = inBox && n < inBox.to ? at(n + 1) - at(n) : after.from - pieces[i].from;
+			grows.set(after.from, Math.max(1, Math.round(grow)));
+			gaps.set(after.from, grow * STRETCH);
+		}
+		const time = after?.bar !== last.bar && after && times.get(after.bar);
+		const isTied = across.some(
+			({ left, right, isSteep }) =>
+				isSteep && after && left < after.from && right > after.from && right < after.from + 300
+		);
+		if (time) gaps.set(after.from, widthOf(time));
+		else if (after?.bar !== last.bar && isTied) gaps.set(after.from, TIE_ROOM);
+	}
+	// The box a beamed group is drawn in, while it's being filled.
+	let open: { box: Box; from: number; children: Element[]; grows: number } | undefined;
+	for (const [n, { i, next }] of runs.entries()) {
+		const starts = boxAt.get(n);
+		if (starts) open = { box: starts, from: pieces[i].from, children: [], grows: 0 };
+		for (const piece of pieces.slice(i, next)) boxOf[piece.bar] ??= bars.length;
+		const last = pieces[next - 1];
+		const after = pieces[next];
+		const isGap = after?.bar === last.bar && gaps.has(after.from);
+		const hyphens = isGap ? last.nodes.flatMap((n) => takeHyphens(n, headAfter(next - 1))) : [];
+		const nodes = pieces.slice(i, next).flatMap((p) => holding.get(p)!);
+		const drawn = draw(pieces[i].from, endOf(next - 1), nodes, [
+			...bracketsOver(pieces[i].from, endOf(next - 1)),
+			...spansOver(pieces[i].from, endOf(next - 1))
+		]);
+		(open ? open.children : children).push(drawn);
+		wide += endOf(next - 1) - pieces[i].from;
+		if (open?.box.to === n) {
+			// The beams, from the first stem to the last, wherever the box puts them.
+			const [first, last] = [open.box.at.get(open.box.from)!, open.box.at.get(open.box.to)!];
+			const beams = el(
+				'svg',
+				{
+					viewBox: box(last - first),
+					width: '100%',
+					height: em(tall),
+					preserveAspectRatio: 'none'
+				},
+				open.box.groups.flatMap((group) => group.beams).map((beam) => move(beam, -first, -line0))
+			);
+			// Physical, as music goes left to right whatever the page does; and a build can't flatten styles
+			// written here.
+			const style = `left:${em(first - open.from)};right:${em(endOf(next - 1) - last)}`;
+			const beamsBox = el('span', { className: ['scorewrap-beams'], style }, [beams]);
+			children.push(
+				el('span', { className: ['scorewrap-beamed'], style: `flex-grow:${open.grows}` }, [
+					...open.children,
+					beamsBox
+				])
+			);
+			barGrows += open.grows;
+			open = undefined;
+		}
+		if (after?.bar !== last.bar) {
+			// One with nowhere to stretch doesn't.
+			const most = children.some((e) => e.tagName === 'span') ? wide * MAX_STRETCH : wide;
+			// It grows as its gaps do, so that all of a line's stretch alike.
+			const style = `flex-grow:${barGrows || 1};flex-basis:${em(wide)};max-width:${em(most)}`;
+			bars.push(el('div', { className: ['scorewrap-bar'], style }, children));
+			widths.push(wide);
+			children = [lines()];
+			wide = 0;
+			barGrows = 0;
+			const room = after && gaps.get(after.from);
+			if (room) {
+				wide = room;
+				const at = after.from;
+				children.push(
+					draw(
+						at,
+						at + room,
+						[],
+						goingOn(at, 0, room).map((e) => move(e, at, 0))
+					)
+				);
+			}
+		} else if (isGap) {
+			const grow = grows.get(after.from) ?? 1;
+			if (open) open.grows += grow;
+			else barGrows += grow;
+			(open ? open.children : children).push(gap(after.from, grow, hyphens));
+		}
+	}
+
+	/**
+	 * The clefs and keys. Which line a change falls on depends on the page's width, so it's measured by
+	 * copies of the bars, without their music: they wrap as the real ones do, so a copy of those up to
+	 * the change is as tall as the lines that start in the old key. One more bar, and it's a line taller
+	 * only if that bar starts a line, which then shows the new time. Each copy holds, and cuts off, what
+	 * goes beside its lines; the next goes on below it.
+	 */
+	const column = (): Element => {
+		// Up to the first change, then from each.
+		const starts = besides.map(({ bar, nodes }, n) => {
+			const drawn = [staffLines(0, room + 5), ...(tidy(nodes, symbols) as Element[])];
+			drawn.forEach((node) => move(node, -start, -line0));
+			return { bar, use: share(`start${n}`, drawn) };
+		});
+		const usesFrom = [0, ...changes].map((bar) => starts.findLast((s) => s.bar <= bar)!.use);
+		const beside = (n: number) => {
+			const drawn = draw(start, room, []);
+			drawn.properties.dataSign = 'start';
+			drawn.children.push(usesFrom[n]());
+			return drawn;
+		};
+		const clefs = (n: number, times: number) => Array.from({ length: times }, () => beside(n));
+		const upTo = (box: number, inside: Element[]): Element[] => [
+			el('div', { className: ['scorewrap-copy'] }, [
+				blank(room - start),
+				el(
+					'div',
+					{ className: ['scorewrap-bars'] },
+					widths
+						.slice(0, box)
+						.map((w) =>
+							el('div', { className: ['scorewrap-bar'], style: `flex-basis:${em(w)}` }, [blank(0)])
+						)
+				),
+				el('div', { className: ['scorewrap-clefs'] }, inside)
+			])
+		];
+		let shown: Element[] = [];
+		let from = 0;
+		for (const [n, bar] of changes.entries()) {
+			const time = times.get(bar);
+			// Past the box the change is in: the bar before's, or one that a tie makes of both.
+			const box = boxOf[bar - 1] + 1;
+			shown = upTo(box, [...shown, ...clefs(n, box - from)]);
+			from = box;
+			if (time && boxOf[bar] === box) {
+				const drawn = draw(time.from, time.from + widthOf(time), time.nodes);
+				const line = el('div', { className: ['scorewrap-change'] }, [beside(n + 1), drawn]);
+				shown = upTo(box + 1, [...shown, line]);
+			}
+		}
+		return el('div', { className: ['scorewrap-clefs'] }, [
+			...shown,
+			...clefs(changes.length, bars.length - from)
+		]);
+	};
+	const clefs = column();
+	return el('div', { className: ['scorewrap-tune'] }, [
+		el('svg', { className: ['scorewrap-symbols'] }, [el('defs', {}, shared)]),
+		blank(room - start),
+		el('div', { className: ['scorewrap-bars'] }, bars),
+		clefs
+	]);
+}
+
+function engrave(tk: Toolkit, abc: string, prefix: string, symbols: Symbols): Element {
+	const load = (data: string, options: Record<string, string | number>) => {
+		tk.setOptions(options);
+		if (!tk.loadData(data) || !tk.getPageCount()) throw new Error('Verovio could not read it');
+	};
+	const drawn = (tune: Mei) => {
+		const spacingLinear = findMei(tune, 'syl').length ? SPACING.words : SPACING.notes;
+		load(writeMei(tune), { inputFrom: 'mei', breaks: 'none', spacingLinear });
+		const page = fromHtml(tk.renderToSVG(1), { fragment: true });
+		const svg = page.children.find(
+			(n): n is Element => n.type === 'element' && n.tagName === 'svg'
+		);
+		const drawing = svg && elementsOf(svg).find((n) => n.tagName === 'svg');
+		if (!drawing) throw new Error('Verovio drew nothing');
+		for (const shape of elementsOf(svg)
+			.filter((n) => n.tagName === 'defs')
+			.flatMap(elementsOf)) {
+			const [path] = shape.tagName === 'path' ? [shape] : elementsOf(shape);
+			const code = String(shape.properties.id ?? path.properties.id).split('-')[0];
+			symbols.shapes.set(code, String(path.properties.d).replace(/ (?=[A-Z-])|(?<=[A-Z]) /g, ''));
+		}
+		return drawing;
+	};
+	const mei = readAbc((voice) => {
+		load(voice, { inputFrom: 'abc', breaks: 'none' });
+		return tk.getMEI();
+	}, abc);
+	const drawing = drawn(mei);
+	const starts = startsIn(mei).map(({ bar, mei }) => ({ bar, drawing: drawn(mei) }));
+	// The note of each metronome mark, from a bar with nothing else in it but the words, measured.
+	const beats = new Map<string, Beat>();
+	for (const { children } of findMei(mei, 'tempo')) {
+		const tempo = readTempo(children.join(''));
+		if (!tempo.beat) continue;
+		const { dur, dots } = tempo.beat;
+		const node = (name: string, attrs: Mei['attrs'], ...children: (Mei | string)[]): Mei => ({
+			name,
+			attrs,
+			children
+		});
+		const alone = structuredClone(mei);
+		const [section] = findMei(alone, 'section');
+		const note = node('note', { pname: 'a', oct: '4', dur, dots: `${dots}`, 'stem.dir': 'up' });
+		const words = node('rend', { fontweight: 'normal' }, tempo.words || '-');
+		section.children = [
+			node(
+				'measure',
+				{ n: '1' },
+				node('staff', { n: '1' }, node('layer', { n: '1' }, note)),
+				node('tempo', { tstamp: '1', staff: '1' }, words)
+			)
+		];
+		tk.setOptions({ svgBoundingBoxes: true });
+		const [measured] = findAll(drawn(alone), 'tempo');
+		tk.setOptions({ svgBoundingBoxes: false });
+		const sizes = findAll(measured, 'bounding-box').flatMap(elementsOf);
+		const [layer] = findAll(drawn(alone), 'layer');
+		const [head] = findAll(layer, 'notehead').flatMap(elementsOf);
+		const [x, y] = String(head.properties.transform)
+			.match(/-?[\d.]+/g)!
+			.map(Number);
+		beats.set(children.join(''), {
+			...tempo,
+			width: Math.max(...sizes.map((e) => Number(e.properties.width))),
+			note: elementsOf(layer).map((part) => move(part, -x, -y))
+		});
+	}
+	return cut(drawing, prefix, symbols, starts, endingsIn(mei), onsetsIn(mei), beats);
+}
+
+/** How the classes it puts on what it draws are named: given "bar", say. */
+export interface Options {
+	className?: (name: string) => string;
+}
+
+/** A page's music: each tune, and the shapes they share, which go in the page once. */
+export interface Page {
+	/** A tune in ABC, drawn. */
+	draw(abc: string): Element;
+	/** The shapes the tunes drawn so far use, defined: to go in the page once, anywhere. */
+	shapes(): Element;
+}
+
+/** Ready to draw a page's music. Every tune on a page must be drawn by the same one. */
+export async function scorewrap(options: Options = {}): Promise<Page> {
+	const tk = await loadToolkit();
+	const symbols: Symbols = { shapes: new Map(), used: new Map() };
+	const name = options.className ?? ((name: string) => `scorewrap-${name}`);
+	// Named as asked.
+	const rename = (root: Element) => {
+		visit(root, 'element', (e: Element) => {
+			const classes = e.properties.className;
+			if (Array.isArray(classes))
+				e.properties.className = classes.map((c) =>
+					typeof c === 'string' && c.startsWith(CLASS) ? name(c.slice(CLASS.length)) : c
+				);
+		});
+		return root;
+	};
+	let tunes = 0;
+	return {
+		draw: (abc) => rename(engrave(tk, abc, `${CLASS}${tunes++}-`, symbols)),
+		shapes: () =>
+			rename(
+				el('svg', { className: [`${CLASS}symbols`], ariaHidden: 'true' }, [
+					el('defs', {}, [...symbols.used.values()])
+				])
+			)
+	};
+}

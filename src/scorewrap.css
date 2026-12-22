@@ -1,0 +1,92 @@
+/*
+ * Scores as scorewrap draws them (draw.ts), sized in em: they're as large as the text around them.
+ * The bars wrap, and stretch to fill their line. Beside them is a column of clefs, one for each line
+ * there could be; the column has no height of its own, so the tune is as tall as its bars, and the
+ * clefs past that are cut off.
+ */
+.scorewrap-tune {
+	/* Music goes left to right, on a level, whatever the page around it does. */
+	direction: ltr;
+	writing-mode: horizontal-tb;
+	position: relative;
+	display: flex;
+	align-items: flex-start;
+	fill: currentColor;
+	stroke: currentColor;
+	/* Cuts off the spare clefs. A bar wider than the page, which can't wrap, scrolls. */
+	overflow-x: auto;
+	overflow-y: hidden;
+}
+.scorewrap-tune svg {
+	display: block;
+	flex: none;
+	overflow: visible;
+}
+/* The shapes the drawings share: defined here, drawn where they're used. */
+.scorewrap-symbols {
+	position: absolute;
+	width: 0;
+	height: 0;
+}
+/* The clef and key for each line there could be; those not needed are cut off. */
+.scorewrap-clefs {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 0;
+	right: 0;
+	overflow: hidden;
+}
+/* The bars again without their music, to measure which line a change falls on (draw.ts). */
+.scorewrap-copy {
+	position: relative;
+	display: flex;
+}
+.scorewrap-change {
+	display: flex;
+}
+/*
+ * One layer for all the bars, so that every staff is behind everything on it, the bar line before
+ * included.
+ */
+.scorewrap-bars {
+	position: relative;
+	z-index: 0;
+	flex: 1 1 0;
+	min-width: 0;
+	display: flex;
+	flex-wrap: wrap;
+}
+.scorewrap-bar {
+	position: relative;
+	flex: 1 0 auto;
+	min-width: 0;
+	display: flex;
+}
+/* Behind the notes. */
+.scorewrap-staff {
+	position: absolute;
+	z-index: -1;
+	top: 0;
+	left: 0;
+	width: 100%;
+}
+.scorewrap-gap {
+	position: relative;
+	flex: 1 1 0;
+}
+.scorewrap-beamed {
+	position: relative;
+	display: flex;
+	flex-shrink: 0;
+}
+/* A beamed group's beams, from its first stem to its last, stretched as the notes move apart. */
+.scorewrap-beams {
+	position: absolute;
+	top: 0;
+}
+.scorewrap-hyphen {
+	position: absolute;
+	top: 0;
+	left: 50%;
+}

@@ -1,0 +1,33 @@
+/* The demo page around the tunes: a column of text, light or dark as the system is. */
+html {
+	color-scheme: light dark;
+}
+body {
+	margin: 0;
+	font:
+		18px/1.6 Georgia,
+		serif;
+	color: #222;
+	background: #fff;
+}
+@media (prefers-color-scheme: dark) {
+	body {
+		color: #eee;
+		background: #121212;
+	}
+}
+main {
+	max-inline-size: 48em;
+	margin-inline: auto;
+	padding: 1em;
+}
+h1,
+h2 {
+	line-height: 1.2;
+}
+h2 {
+	font-size: 1em;
+}
+.demo-error {
+	color: #b00;
+}

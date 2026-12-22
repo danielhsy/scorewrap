@@ -1,0 +1,54 @@
+{
+	"name": "scorewrap",
+	"version": "0.1.0",
+	"description": "Music scores, drawn as SVG at build time, that wrap and stretch like text",
+	"license": "Apache-2.0",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/danielhsy/scorewrap.git"
+	},
+	"homepage": "https://github.com/danielhsy/scorewrap#readme",
+	"bugs": {
+		"url": "https://github.com/danielhsy/scorewrap/issues"
+	},
+	"type": "module",
+	"engines": {
+		"node": ">=22"
+	},
+	"files": [
+		"dist",
+		"src"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./scorewrap.css": "./src/scorewrap.css"
+	},
+	"scripts": {
+		"dev": "vite",
+		"build": "tsc -p tsconfig.build.json",
+		"prepublishOnly": "npm run build",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"format": "prettier --write . --ignore-path .gitignore --ignore-path .git/info/exclude",
+		"format:check": "prettier --check . --ignore-path .gitignore --ignore-path .git/info/exclude"
+	},
+	"dependencies": {
+		"@types/hast": "^3.0.5",
+		"hast-util-from-html": "^2.0.3",
+		"hast-util-to-html": "^9.0.6",
+		"hast-util-to-text": "^4.0.5",
+		"unist-util-visit": "^5.1.0",
+		"verovio": "^6.5.0"
+	},
+	"devDependencies": {
+		"@types/node": "^22.20.5",
+		"prettier": "^3.8.3",
+		"typescript": "^6.0.2",
+		"vite": "^8.4.5",
+		"vitest": "^4.1.9"
+	}
+}
