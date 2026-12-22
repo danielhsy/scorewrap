@@ -15,6 +15,9 @@ import {
 	type Mei,
 	type Tempo
 } from './abc.js';
+import { describeMusic, type Bar } from './words/describe.js';
+import { enGB } from './words/en-gb.js';
+import type { Language } from './words/language.js';
 
 // Draws music as SVG in the page: no script and no music font (the symbols are drawn as shapes), in
 // the colour of the text around it. At build time, or on a server.
@@ -32,7 +35,8 @@ import {
 // - what goes over several of these (ties, slurs, hairpins, an ending's bracket) is drawn over each
 //   piece and gap it covers, so it stretches and wraps with them. Only a slur where it's steep would
 //   show the joins, so the notes there stay together, up to the bar line;
-// Everything is sized in em.
+// Everything is sized in em. Screen readers get the music in words instead (words/), each bar's in the
+// bar: a screen reader goes through the tune's bars.
 
 // What the classes it draws with start with, as are the ids of what it defines.
 const CLASS = 'scorewrap-';
@@ -205,6 +209,11 @@ function move(node: Element, dx: number, dy: number): Element {
 	return node;
 }
 
+/** The words, for screen readers: what the tune's set in, and those of the bars in each box. */
+interface Words {
+	start: ElementContent[];
+	bars: (bars: number[]) => ElementContent[];
+}
 /**
  * Where each note, chord and rest is in the words (its bar, voice, and place: "3.1.2"), and what it
  * is; and which bar each clef, key and time is for. By their ids in the drawing.
@@ -500,7 +509,8 @@ function cut(
 	onsets: Map<string, number>,
 	graces: Set<string>,
 	beats: Map<string, Beat>,
-	labels: Labels = new Map()
+	labels: Labels,
+	words: Words
 ): Element {
 	const [, , width, height] = String(drawing.properties.viewBox).split(' ').map(Number);
 	const measures = findAll(drawing, 'measure');
@@ -1067,6 +1077,8 @@ function cut(
 			const most = children.some((e) => e.tagName === 'span') ? wide * MAX_STRETCH : wide;
 			// It grows as its gaps do, so that all of a line's stretch alike.
 			const style = `flex-grow:${barGrows || 1};flex-basis:${em(wide)};max-width:${em(most)}`;
+			const inBox = boxOf.flatMap((box, bar) => (box === bars.length ? [bar] : []));
+			children.push(el('div', { className: ['scorewrap-words'] }, words.bars(inBox)));
 			bars.push(el('div', { className: ['scorewrap-bar'], style }, children));
 			widths.push(wide);
 			children = [lines()];
@@ -1148,12 +1160,20 @@ function cut(
 	return el('div', { className: ['scorewrap-tune'] }, [
 		el('svg', { className: ['scorewrap-symbols'] }, [el('defs', {}, shared)]),
 		blank(room - start),
+		// What it's set in, before its bars.
+		el('div', { className: ['scorewrap-words'] }, words.start),
 		el('div', { className: ['scorewrap-bars'], style: marginStyle }, bars),
 		clefs
 	]);
 }
 
-function engrave(tk: Toolkit, abc: string, prefix: string, symbols: Symbols): Element {
+function engrave(
+	tk: Toolkit,
+	abc: string,
+	prefix: string,
+	symbols: Symbols,
+	language: Language
+): Element {
 	const load = (data: string, options: Record<string, string | number>) => {
 		tk.setOptions(options);
 		if (!tk.loadData(data) || !tk.getPageCount()) throw new Error('Verovio could not read it');
@@ -1220,13 +1240,70 @@ function engrave(tk: Toolkit, abc: string, prefix: string, symbols: Symbols): El
 			note: elementsOf(layer).map((part) => move(part, -x, -y))
 		});
 	}
+	const { label, bars } = describeMusic(mei, language);
+	const labels: Labels = new Map();
+	for (const { bar, events = [] } of bars)
+		events.forEach((notes, voice) =>
+			notes.forEach(({ id, said }, n) => labels.set(id, { at: `${bar}.${voice}.${n}`, said }))
+		);
+	// Each bar's words, and a change's before the bar it's for; each says which it is, for the explorer.
+	// (In the language's own direction: the tune's is left to right.)
+	const dir = language.dir;
+	const text = (value: string): Text => ({ type: 'text', value });
+	const saying = ({ said, voices, bar, change }: Bar): Element[] =>
+		bar === undefined
+			? [el('p', { dataChange: String(change), dir }, [text(said)])]
+			: [
+					el('div', { dataBar: String(bar), dir }, [
+						el('p', {}, [text(said)]),
+						...(voices.length
+							? [
+									el(
+										'ul',
+										{},
+										voices.map((voice) => el('li', {}, [text(voice)]))
+									)
+								]
+							: [])
+					])
+				];
+	const [opening] = bars;
+	const words: Words = {
+		start: saying(opening),
+		bars: (inBox) =>
+			bars
+				.slice(1)
+				.filter(({ bar, change }) => inBox.includes(bar ?? change!))
+				.flatMap(saying)
+	};
 	const [endings, onsets, graces] = [endingsIn(mei), onsetsIn(mei), gracesIn(mei)];
-	return cut(drawing, prefix, symbols, starts, endings, onsets, graces, beats);
+	const tune = cut(drawing, prefix, symbols, starts, endings, onsets, graces, beats, labels, words);
+
+	// A figure for screen readers, not hidden, as it can be reached with the keyboard where it scrolls,
+	// and a list of its bars. What's drawn is hidden, as some would read its words out in pieces.
+	Object.assign(tune.properties, { role: 'figure', ariaLabel: label, lang: language.lang });
+	const isWords = (e: Element) => classesOf(e) === `${CLASS}words`;
+	for (const part of elementsOf(tune)) {
+		if (isWords(part)) continue;
+		if (classesOf(part) !== `${CLASS}bars`) {
+			part.properties.ariaHidden = 'true';
+			continue;
+		}
+		part.properties.role = 'list';
+		for (const bar of elementsOf(part)) {
+			bar.properties.role = 'listitem';
+			for (const drawn of elementsOf(bar))
+				if (!isWords(drawn)) drawn.properties.ariaHidden = 'true';
+		}
+	}
+	return tune;
 }
 
-/** How the classes it puts on what it draws are named: given "bar", say. */
 export interface Options {
+	/** How the classes it puts on what it draws are named: given "bar", say. */
 	className?: (name: string) => string;
+	/** What the music's said in, for screen readers: British English if not given. */
+	language?: Language;
 }
 
 /** A page's music: each tune, and the shapes they share, which go in the page once. */
@@ -1242,6 +1319,7 @@ export async function scorewrap(options: Options = {}): Promise<Page> {
 	const tk = await loadToolkit();
 	const symbols: Symbols = { shapes: new Map(), used: new Map() };
 	const name = options.className ?? ((name: string) => `scorewrap-${name}`);
+	const language = options.language ?? enGB;
 	// Named as asked.
 	const rename = (root: Element) => {
 		visit(root, 'element', (e: Element) => {
@@ -1255,7 +1333,7 @@ export async function scorewrap(options: Options = {}): Promise<Page> {
 	};
 	let tunes = 0;
 	return {
-		draw: (abc) => rename(engrave(tk, abc, `${CLASS}${tunes++}-`, symbols)),
+		draw: (abc) => rename(engrave(tk, abc, `${CLASS}${tunes++}-`, symbols, language)),
 		shapes: () =>
 			rename(
 				el('svg', { className: [`${CLASS}symbols`], ariaHidden: 'true' }, [

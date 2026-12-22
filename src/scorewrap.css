@@ -17,6 +17,17 @@
 	overflow-x: auto;
 	overflow-y: hidden;
 }
+/* The music in words, for screen readers: what it's set in, then each bar's, in the bar. */
+.scorewrap-words {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border-width: 0;
+}
 .scorewrap-tune svg {
 	display: block;
 	flex: none;
