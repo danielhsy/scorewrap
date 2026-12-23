@@ -866,15 +866,24 @@ function cut(
 		const [measure] = findAll(from.drawing, 'measure');
 		const lineAt = (line: Element) => Number(String(line.properties.d).match(/-?[\d.]+/g)![1]);
 		const [time] = findAll(measure, 'meterSig');
-		room = Math.max(room, reach(time)[0] - 40);
+		const own = Math.max(from.bar ? -Infinity : clefEnd, reach(time)[0] - 40);
+		room = Math.max(room, own);
 		const nodes = findAll(measure, 'staff').map((part, s) => {
 			const top = elementsOf(part).find((e) => e.tagName === 'path')!;
 			const move = lineAt(staff[s * 5]) - lineAt(top);
 			const signs = elementsOf(part).filter((e) => isKind(e, 'clef', 'keySig'));
 			return move ? el('g', { transform: `translate(0, ${move})` }, signs) : el('g', {}, signs);
 		});
-		return { bar: from.bar, nodes: [...brace, ...nodes] };
+		return { bar: from.bar, room: own, nodes: [...brace, ...nodes] };
 	});
+	// PROTOTYPE: each line starts after its own clef and key. The column is as wide as the narrowest;
+	// a bar in a wider key has room before it that only a line's first bar keeps (see roomBefore).
+	const narrow = Math.min(...besides.map((b) => b.room));
+	// (Not for a hair's difference, as between one sharp and one flat.)
+	const indentAt = (bar: number) => {
+		const indent = besides.findLast((b) => b.bar <= bar)!.room - narrow;
+		return indent < 15 ? 0 : indent;
+	};
 	const changes = [...new Set([...besides.slice(1).map((b) => b.bar), ...times.keys()])].sort(
 		(a, b) => a - b
 	);
@@ -929,10 +938,82 @@ function cut(
 			return [time, right - time.from] as const;
 		})
 	);
-	const margin = Math.max(0, ...warnings.values());
-	const marginStyle = margin ? `padding-right:${em(margin)}` : undefined;
 	const blank = (width: number) => el('svg', { width: em(width), height: em(tall) });
+	// What gives a bar its least width, and the line its height: a letter, spaced that wide, on a line
+	// that tall. Text, so that a line breaks only where the text may: at an image it might anywhere.
+	const strut = (width: number) =>
+		el(
+			'span',
+			{
+				className: ['scorewrap-strut'],
+				style: `letter-spacing:${em(width)};line-height:${em(tall)}`
+			},
+			[el('span', {}, [{ type: 'text', value: 'z' }])]
+		);
+	const NBSP = '\u00a0';
+	const ZWSP = '\u200b';
+	// The least the room before a bar leaves mid-line: Chrome breaks inside a piece of text only if
+	// it's wider than 1px. The bar takes it back, starting that much before its span.
+	const EPS = 70;
+	// Room before a bar that is there only when the bar starts a line: a space of minus `cancel`, which
+	// a line break after it removes, then a letter `cancel + more` wide; mid-line they net `more`. (One
+	// piece of text: Chrome takes a piece that comes to less than nothing as nothing.) Mid-line the
+	// space has what justifying the line gives every space, so the staff is drawn over that, up to
+	// where the bar's music starts. Where the line breaks, the span is in two, its start after its end,
+	// and that staff has no width: the column draws the staff there.
+	const roomBefore = (
+		cancel: number,
+		more: number,
+		inset: number,
+		from: number,
+		at: number,
+		lent: number
+	) =>
+		el(
+			'span',
+			{
+				className: ['scorewrap-room'],
+				style: `letter-spacing:${em(cancel + more)};word-spacing:${em(-(2 * cancel + more))}`
+			},
+			[
+				el('span', {}, [{ type: 'text', value: lent ? 'y x' : ' x' }]),
+				el(
+					'span',
+					{
+						className: ['scorewrap-seam'],
+						// (From 0.06em under the bar before, so that there's no seam.)
+						style: `left:${em(lent - 27)};right:${em(-inset)}`
+					},
+					// With what goes on over the bar line there, as a gap has.
+					[
+						lines(),
+						...[
+							...brackets
+								.filter(({ left, right }) => left < at && right > from)
+								.map(({ y }) => line(`M-1 ${y}H101`)),
+							...across
+								.filter(({ left, right }) => left < at && right > from)
+								.map((span) => {
+									// Where no room is kept there, a sliver of it, as it is at the bar line.
+									const [a, b] = [partOf(span, from), partOf(span, at, true)];
+									return span.draw(b > a ? [a, b] : [Math.max(0, a - 0.002), Math.min(1, a + 0.002)], -1, 101);
+								})
+						].map((e) => stretched([move(e, 0, -line0)]))
+					]
+				)
+			]
+		);
+	// For each box: what comes before it in the line, how wide its strut is, how much it grows; and for
+	// a change of time, its bar's first box and the time as a line's start shows it.
+	const before: (Element | undefined)[] = [];
+	const struts: number[] = [];
+	const growOf: number[] = [];
+	const overs: { box: number; drawn: Element; indent: number }[] = [];
+	// The head of the box being filled: its room at a line's start, and how much of it mid-line cancels.
+	let head = { h: indentAt(0), c: 0, more: 0, from: 0, at: 0, lent: 0 };
+	const lending: number[] = [];
 	let children: Element[] = [lines()];
+	const warned = new Set<Piece>();
 	let wide = 0;
 	let barGrows = 0;
 	// Each beamed group over several runs is drawn in a box, its beams stretched as the box is: its gaps
@@ -1126,8 +1207,14 @@ function cut(
 		const warning = next === i + 1 && warnings.get(pieces[i]);
 		if (warning) {
 			const { from } = pieces[i];
-			const shown = draw(from, from + warning, nodes, [staffLines(from, from + warning)]);
-			children.push(el('span', { className: ['scorewrap-warning'] }, [shown]));
+			const shown = draw(from, from + warning, nodes, [
+				...bracketsOver(from, from + warning),
+				...spansOver(from, from + warning)
+			]);
+			(open ? open.children : children).push(shown);
+			if (open) open.least += warning;
+			else least += warning;
+			warned.add(pieces[i]);
 		} else {
 			(open ? open.children : children).push(drawn);
 			wide += endOf(next - 1) - pieces[i].from;
@@ -1168,30 +1255,81 @@ function cut(
 		if (after?.bar !== last.bar) {
 			// It grows as its gaps do, so that all of a line's stretch alike.
 			// Squeezed, it's as narrow as it can be, so that it wraps only when it can't fit so.
-			const style = `flex-grow:${barGrows || 1};flex-basis:${em(least)}`;
 			grows += barGrows || 1;
+			growOf.push(barGrows || 1);
 			const inBox = boxOf.flatMap((box, bar) => (box === bars.length ? [bar] : []));
-			children.push(el('div', { className: ['scorewrap-words'] }, words.bars(inBox)));
-			bars.push(el('div', { className: ['scorewrap-bar'], style }, children));
+			// Where its music starts in its span: after the room it always has, less what the pair before
+			// it leaves mid-line.
+			const inset = head.h - head.c - head.more;
+			// The head of the next box.
+			let next: typeof head | undefined;
+			let drawnFirst: Element | undefined;
+			let roomFirst = 0;
+			if (after) {
+				const indent = indentAt(after.bar);
+				let [h, c, from] = [indent, indent, after.from];
+				const room = gaps.get(after.from);
+				if (room) {
+					const at = after.from;
+					const time = times.get(after.bar);
+					const start = time ? time.from : at;
+					const added = goingOn(at, at, 0, room).map((e) => move(e, start, 0));
+					if (time && warned.has(time)) {
+						// The time is at the end of the bar before. Where this bar starts a line, it has room
+						// for the time again, which the column draws there; mid-line, only as much more as
+						// brings its notes to where they'd be after the time.
+						overs.push({
+							box: bars.length + 1,
+							drawn: draw(start, start + room, holding.get(time)!, [
+								staffLines(start - 1, start + room),
+								...added
+							]),
+							indent
+						});
+						h += room;
+						c += warnings.get(time)!;
+						from = time.from + warnings.get(time)!;
+					} else {
+						roomFirst = room;
+						drawnFirst = draw(start, start + room, time ? holding.get(time)! : [], added);
+					}
+				}
+				// (At least 0.06em more than the room the bar always has, which the bar takes back: the
+				// staff over the room starts that much early (scorewrap.css) and must stop that much short,
+				// so that it comes to no width where the line breaks.)
+				const more = c ? Math.max(EPS, h - c + 27) : 0;
+				// The room's text starts with a letter as wide as the one that makes the room, which this
+				// bar gives up the width for and draws over: Firefox takes the part of the text that ends a
+				// line as no narrower than nothing, before it takes the space off. (A bar narrower than the
+				// letter is then as wide as the letter.)
+				const lent = c ? c + more : 0;
+				next = { h, c, more, from, at: after.from, lent };
+			}
+			const lends = next?.lent ?? 0;
+			before.push(head.c ? roomBefore(head.c, head.more, inset, head.from, head.at, head.lent) : undefined);
+			const stiff = Math.max(0, least + inset - lends);
+			struts.push(stiff);
+			lending.push(lends);
+			const style = [inset && `left:${em(inset)}`, lends && `right:${em(-lends)}`].filter(Boolean).join(';');
+			bars.push(
+				el('div', { className: ['scorewrap-bar'], dataHead: em(head.h), dataMid: em(head.h - head.c) }, [
+					el('span', { className: ['scorewrap-stretch'] }, []),
+					// (Neither first nor last in the bar: Firefox won't break a line before it, and Safari puts
+					// it on the next line when this one is exactly full, so that the bar's span is in two.)
+					el('div', { className: ['scorewrap-notes'], style: style || undefined }, children),
+					el('div', { className: ['scorewrap-words'] }, words.bars(inBox)),
+					strut(stiff)
+				])
+			);
 			widths.push(least);
 			children = [lines()];
 			wide = 0;
 			barGrows = 0;
 			least = 0;
-			const room = after && gaps.get(after.from);
-			if (room) {
-				wide = least = room;
-				const at = after.from;
-				const time = times.get(after.bar);
-				const from = time ? time.from : at;
-				children.push(
-					draw(
-						from,
-						from + room,
-						time ? holding.get(time)! : [],
-						goingOn(at, at, 0, room).map((e) => move(e, from, 0))
-					)
-				);
+			if (next) head = next;
+			if (drawnFirst) {
+				wide = least = roomFirst;
+				children.push(drawnFirst);
 			}
 		} else if (isGap) {
 			const { grow, least: basis } = gapAfter.get(n)!;
@@ -1212,8 +1350,8 @@ function cut(
 	 */
 	const column = (): Element => {
 		// Up to the first change, then from each.
-		const starts = besides.map(({ bar, nodes }, n) => {
-			const drawn = [staffLines(0, room + 5), ...(tidy(nodes, symbols) as Element[])];
+		const starts = besides.map(({ bar, nodes, room: own }, n) => {
+			const drawn = [staffLines(0, own + 5), ...(tidy(nodes, symbols) as Element[])];
 			drawn.forEach((node) => move(node, -start, -line0));
 			return { bar, use: share(`start${n}`, drawn) };
 		});
@@ -1229,15 +1367,28 @@ function cut(
 		const clefs = (n: number, times: number) => Array.from({ length: times }, () => beside(n));
 		const upTo = (box: number, inside: Element[]): Element[] => [
 			el('div', { className: ['scorewrap-copy'] }, [
-				blank(room - start),
+				blank(narrow - start),
 				el(
 					'div',
-					{ className: ['scorewrap-bars'], style: marginStyle },
-					widths
-						.slice(0, box)
-						.map((w) =>
-							el('div', { className: ['scorewrap-bar'], style: `flex-basis:${em(w)}` }, [blank(0)])
-						)
+					{ className: ['scorewrap-bars'] },
+					struts.slice(0, box).flatMap((w, b): ElementContent[] => {
+						const room = before[b];
+						// Wrapping as the real ones do: the same room before, held to the bar the same way.
+						// The last has no room after it to give width up to: the letter alone, the same width.
+						const bar: ElementContent[] =
+							b === box - 1 && lending[b]
+								? [
+										strut(w),
+										el(
+											'span',
+											{ className: ['scorewrap-room'], style: `letter-spacing:${em(lending[b])}` },
+											[el('span', {}, [{ type: 'text', value: 'y' }])]
+										)
+									]
+								: [strut(w)];
+						if (room) return [el('span', room.properties, [room.children[0]]), ...bar];
+						return b ? [{ type: 'text', value: ZWSP }, ...bar] : bar;
+					})
 				),
 				el('div', { className: ['scorewrap-clefs'] }, inside)
 			])
@@ -1250,24 +1401,44 @@ function cut(
 			shown = upTo(box, [...shown, ...clefs(n, box - from)]);
 			from = box;
 		}
+		// A change of time where its bar starts a line: the copy up to that bar is then a line taller
+		// than the copy up to the bar before, and shows what's below that one.
+		const timesAtStarts = overs.map(({ box, drawn, indent }) => {
+			drawn.properties.style = `margin-left:${em(narrow - start + indent)}`;
+			const [over] = upTo(box + 1, [...upTo(box, []), drawn]);
+			over.properties.className = ['scorewrap-copy', 'scorewrap-over'];
+			return over;
+		});
 		return el('div', { className: ['scorewrap-clefs'] }, [
 			...shown,
-			...clefs(changes.length, bars.length - from)
+			...clefs(changes.length, bars.length - from),
+			...timesAtStarts
 		]);
 	};
 	const clefs = column();
 	// After the last bar, room that grows as an average bar does: so the last line is spaced as if
 	// another bar followed it, and stops short of the edge, as the last line of a paragraph does.
-	const end = el('div', {
-		className: ['scorewrap-end'],
-		style: `flex-grow:${Math.round(grows / bars.length)}`
+	// PROTOTYPE: a bar grows as it has spaces, which the line's justifying stretches alike.
+	const UNITS = 40;
+	const unit = grows / bars.length / UNITS;
+	bars.forEach((bar, b) => {
+		const n = Math.max(1, Math.round(growOf[b] / unit));
+		(bar.children[0] as Element).children = [{ type: 'text', value: NBSP.repeat(n) }];
 	});
+	const end = el('span', { className: ['scorewrap-stretch', 'scorewrap-end'] }, [
+		{ type: 'text', value: NBSP.repeat(UNITS) }
+	]);
+	const inLine: ElementContent[] = bars.flatMap((bar, b): ElementContent[] => {
+		const room = before[b];
+		return room ? [room, bar] : b ? [{ type: 'text', value: ZWSP }, bar] : [bar];
+	});
+	inLine.push(end, { type: 'text', value: ZWSP }, el('span', { className: ['scorewrap-last'] }));
 	return el('div', { className: ['scorewrap-tune'] }, [
 		el('svg', { className: ['scorewrap-symbols'] }, [el('defs', {}, shared)]),
-		blank(room - start),
+		blank(narrow - start),
 		// What it's set in, before its bars.
 		el('div', { className: ['scorewrap-words'] }, words.start),
-		el('div', { className: ['scorewrap-bars'], style: marginStyle }, [...bars, end]),
+		el('div', { className: ['scorewrap-bars'] }, inLine),
 		clefs
 	]);
 }

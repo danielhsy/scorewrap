@@ -66,18 +66,68 @@
 	z-index: 0;
 	flex: 1 1 0;
 	min-width: 0;
-	display: flex;
-	flex-wrap: wrap;
+	/* PROTOTYPE: the bars are words in justified lines. */
+	display: block;
+	text-align: justify;
+	line-height: 0;
+	white-space: normal;
+	letter-spacing: normal;
+	word-spacing: normal;
+	text-indent: 0;
 }
 /* After the last bar: room that grows, so that the last line can stop short. */
-.scorewrap-end {
-	flex-basis: 0;
-}
 .scorewrap-bar {
 	position: relative;
-	flex: 1 0 auto;
-	min-width: 0;
-	display: flex;
+	display: inline;
+}
+/* A bar's music, over its span: as wide as the line's justifying makes that. */
+.scorewrap-notes {
+	position: absolute;
+	left: 0;
+	right: 0;
+	/* Inline, so that with no `top` it's at the top of its line. */
+	display: inline-flex;
+	vertical-align: top;
+}
+/* The spaces a bar grows by: of no width until the line is justified. */
+.scorewrap-stretch {
+	font-size: 0;
+}
+/*
+ * What gives a bar its least width, and the line its height (draw.ts). At the line's top, so that the
+ * line is no taller. Letter-spacing needs a size in Safari.
+ */
+.scorewrap-strut,
+.scorewrap-strut span {
+	vertical-align: top;
+}
+.scorewrap-strut span,
+.scorewrap-room > span:first-child {
+	font-size: 0.02px;
+	visibility: hidden;
+}
+/* Room before a bar only where it starts a line (draw.ts). Letter-spacing needs a size in Safari. */
+.scorewrap-room {
+	position: relative;
+}
+/* The staff over it. Inline, so that with no `top` it's at the top of its line. */
+.scorewrap-seam {
+	position: absolute;
+	display: inline-block;
+	vertical-align: top;
+}
+/* Wraps to a line of its own, of no height, so the last line of bars is justified too. */
+.scorewrap-last {
+	display: inline-block;
+	width: 100%;
+	height: 0;
+	vertical-align: top;
+}
+.scorewrap-over {
+	position: absolute;
+	top: 0;
+	left: 0;
+	right: 0;
 }
 /* Behind the notes. */
 .scorewrap-staff {
@@ -91,10 +141,6 @@
  * A change of time at the end of a bar, which takes no room: past a line's end, it's in the margin
  * kept for it; otherwise it's over the same time at the start of the next bar.
  */
-.scorewrap-warning {
-	display: flex;
-	width: 0;
-}
 .scorewrap-gap {
 	position: relative;
 	flex: 1 1 0;
