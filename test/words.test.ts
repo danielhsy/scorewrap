@@ -147,7 +147,9 @@ describe('the words in a tune, drawn', () => {
 		expect(bars).toHaveLength(3);
 		for (const [n, bar] of bars.entries()) {
 			expect(bar).toMatch(/^ style="[^"]*" role="listitem">/);
-			expect(bar).toContain(`<div class="scorewrap-words"><div data-bar="${n}"><p>Bar ${n + 1}.`);
+			expect(bar).toContain(
+				`<div class="scorewrap-words"><div data-bar="${n}" data-across="Bar ${n + 1}. {}"><p>Bar ${n + 1}.`
+			);
 		}
 		expect(bars[2]).toContain('“end”');
 		// All that's drawn is hidden: each of a bar's parts but its words.
@@ -175,6 +177,10 @@ describe('the words in a tune, drawn', () => {
 		);
 		expect(marked.map(([at]) => at)).toEqual(['0.0.0', '0.0.1', '0.0.2', '1.0.0']);
 		expect(marked[1][1]).toBe('Crotchet rest.');
+		// Each bar's heading, once, with a slot for a note reached from another bar.
+		expect(
+			[...html.matchAll(/<div data-bar="\d" data-across="([^"]+)">/g)].map(([, a]) => a)
+		).toEqual(['Bar 1. {}', 'Bar 2. {}']);
 	});
 
 	it('marks a change with the bar it’s for, and says it just before that bar', async () => {
@@ -182,8 +188,25 @@ describe('the words in a tune, drawn', () => {
 		expect([...html.matchAll(/<p data-change="(\d)">/g)].map(([, n]) => n)).toEqual(['0', '2']);
 		const bars = html.split('class="scorewrap-bars"')[1].split('class="scorewrap-bar"').slice(1);
 		expect(bars[2]).toContain(
-			'<div class="scorewrap-words"><p data-change="2">Change: G major.</p><div data-bar="2">'
+			'<div class="scorewrap-words"><p data-change="2">Change: G major.</p><div data-bar="2" data-across="Bar 3. {}">'
 		);
+		// The clef and key beside each line say which bar what they show is from.
+		const column = html.split('class="scorewrap-clefs"').slice(1).join('');
+		expect(new Set([...column.matchAll(/data-from="(\d)"/g)].map(([, n]) => n))).toEqual(
+			new Set(['0', '2'])
+		);
+	});
+
+	it('says which of how many a voice is, for the explorer, in its list', async () => {
+		const html = await drawn(
+			'M:2/4\nL:1/4\n%%score {1 | (2 3)}\nV:1\nV:2 clef=bass\nV:3 clef=bass\nK:C\n' +
+				'[V:1] c d |\n[V:2] E, G, |\n[V:3] C,2 |'
+		);
+		expect([...html.matchAll(/<li data-said="([^"]+)">/g)].map(([, said]) => said)).toEqual([
+			'Upper staff, 1 of 3: crotchets C 5, D.',
+			'Lower staff, voice 1, 2 of 3: crotchets E 3, G.',
+			'Lower staff, voice 2, 3 of 3: minim C 3.'
+		]);
 	});
 
 	it('is in the language asked for, and in its direction', async () => {
@@ -192,7 +215,7 @@ describe('the words in a tune, drawn', () => {
 		expect(html).toContain('<p>Measure 1.');
 		const rtl = await drawn(TUNE, { language: { ...enGB, lang: 'en-x-test', dir: 'rtl' } });
 		expect(rtl).toContain('lang="en-x-test"');
-		expect(rtl).toContain('<div data-bar="0" dir="rtl">');
+		expect(rtl).toContain('<div data-bar="0" data-across="Bar 1. {}" dir="rtl">');
 		expect(rtl).toContain('<p data-change="0" dir="rtl">');
 	});
 });

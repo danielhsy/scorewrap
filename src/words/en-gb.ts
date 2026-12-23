@@ -116,6 +116,7 @@ export function english(
 			return staves === 2 ? (staff ? 'lower staff' : 'upper staff') : `staff ${staff + 1}`;
 		},
 		voice: (voice) => `voice ${voice}`,
+		among: (n, of) => `${n} of ${of}`,
 		part: (where, said) => {
 			const who = where.filter(Boolean).join(', ');
 			return who ? `${capitalize(lang, who)}: ${said}.` : `${capitalize(lang, said)}.`;

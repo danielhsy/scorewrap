@@ -1124,6 +1124,8 @@ function cut(
 		const beside = (n: number) => {
 			const drawn = draw(start, room, []);
 			drawn.properties.dataSign = 'start';
+			// Which bar what it shows is from: the tune's start, or a change.
+			drawn.properties.dataFrom = String([0, ...changes][n]);
 			drawn.children.push(usesFrom[n]());
 			return drawn;
 		};
@@ -1250,18 +1252,18 @@ function engrave(
 	// (In the language's own direction: the tune's is left to right.)
 	const dir = language.dir;
 	const text = (value: string): Text => ({ type: 'text', value });
-	const saying = ({ said, voices, bar, change }: Bar): Element[] =>
+	const saying = ({ said, voices, explored, across, bar, change }: Bar): Element[] =>
 		bar === undefined
 			? [el('p', { dataChange: String(change), dir }, [text(said)])]
 			: [
-					el('div', { dataBar: String(bar), dir }, [
+					el('div', { dataBar: String(bar), dataAcross: across, dir }, [
 						el('p', {}, [text(said)]),
 						...(voices.length
 							? [
 									el(
 										'ul',
 										{},
-										voices.map((voice) => el('li', {}, [text(voice)]))
+										voices.map((voice, v) => el('li', { dataSaid: explored?.[v] }, [text(voice)]))
 									)
 								]
 							: [])

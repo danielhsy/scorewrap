@@ -24,6 +24,10 @@
 			"types": "./dist/index.d.ts",
 			"default": "./dist/index.js"
 		},
+		"./interactive": {
+			"types": "./dist/interactive.d.ts",
+			"default": "./dist/interactive.js"
+		},
 		"./scorewrap.css": "./src/scorewrap.css"
 	},
 	"scripts": {
@@ -46,6 +50,7 @@
 	},
 	"devDependencies": {
 		"@types/node": "^22.20.5",
+		"jsdom": "^31.3.0",
 		"prettier": "^3.8.3",
 		"typescript": "^6.0.2",
 		"vite": "^8.4.5",

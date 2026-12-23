@@ -1,4 +1,5 @@
 import { countBars, elementsIn, endingsIn, findMei, readTempo, type Mei } from '../abc.js';
+import { SLOT } from '../slot.js';
 import type { Accidental, Clef, Heading, Language, Length, Mark } from './language.js';
 
 // Music as words, for screen readers, worked out from the notes (as MathJax does for maths). It says
@@ -258,6 +259,10 @@ function marksIn(section: Mei, language: Language): Map<string, string[]> {
 export interface Bar {
 	said: string;
 	voices: string[];
+	/** A note in it as the explorer says it, reached from another bar: its heading, with a slot for the note. */
+	across?: string;
+	/** Each voice as the explorer says it, with which of how many it is. */
+	explored?: string[];
 	bar?: number;
 	events?: Event[][];
 	/** What it's set in, or a change: the bar it's for. */
@@ -311,6 +316,8 @@ export function describeMusic(mei: Mei, language: Language): { label: string; ba
 		});
 		const ties = new Set(findMei(node, 'tie').map((t) => (t.attrs.startid ?? '').replace('#', '')));
 		const events: Event[][] = [];
+		const wheres: string[][] = [];
+		const saids: string[] = [];
 		const parts = findMei(node, 'staff').flatMap((staff, s) => {
 			const layers = findMei(staff, 'layer');
 			return layers.map((layer, l) => {
@@ -324,6 +331,8 @@ export function describeMusic(mei: Mei, language: Language): { label: string; ba
 				} = readLayer(layer, language, key, ties, marks, from);
 				tied.set(id, over);
 				events.push(notes);
+				wheres.push(where);
+				saids.push(said);
 				return language.part(where, said);
 			});
 		});
@@ -348,8 +357,16 @@ export function describeMusic(mei: Mei, language: Language): { label: string; ba
 		bars.push({
 			said: alone ? language.bar(heading, parts[0]) : language.bar(heading),
 			voices: alone ? [] : parts,
+			...(alone
+				? {}
+				: {
+						explored: saids.map((said, v) =>
+							language.part([...wheres[v], language.among(v + 1, saids.length)], said)
+						)
+					}),
 			bar: bar - 1,
-			events
+			events,
+			across: language.bar(heading, SLOT)
 		});
 	}
 	return { label: language.tune(Math.max(0, ...counted.map((c) => c.to))), bars };

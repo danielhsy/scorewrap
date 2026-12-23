@@ -90,6 +90,8 @@ export interface Language {
 	voice(voice: number): string;
 	/** Who plays a part, then the part, as a sentence: "Upper staff, voice 2: crotchets C 4, E." */
 	part(where: string[], said: string): string;
+	/** Which of how many: "1 of 2", for a part reached in the explorer, as it's not the whole bar. */
+	among(n: number, of: number): string;
 	/** A bar: its heading, and what's in it if it's one part. */
 	bar(heading: Heading, said?: string): string;
 

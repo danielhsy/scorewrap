@@ -39,9 +39,13 @@
 	width: 0;
 	height: 0;
 }
-/* The clef and key for each line there could be; those not needed are cut off. */
+/*
+ * The clef and key for each line there could be; those not needed are cut off. It's over the bars, so
+ * clicks go through it, to them.
+ */
 .scorewrap-clefs {
 	position: absolute;
+	pointer-events: none;
 	top: 0;
 	bottom: 0;
 	left: 0;
@@ -96,13 +100,49 @@
 	display: flex;
 	flex-shrink: 0;
 }
-/* A beamed group's beams, from its first stem to its last, stretched as the notes move apart. */
+/*
+ * A beamed group's beams, from its first stem to its last, stretched as the notes move apart. It's
+ * over the notes, so clicks go through it, to them.
+ */
 .scorewrap-beams {
 	position: absolute;
 	top: 0;
+	pointer-events: none;
 }
 .scorewrap-hyphen {
 	position: absolute;
 	top: 0;
 	left: 50%;
+}
+/*
+ * A tune being explored (explore.ts): what's being read out, highlighted in MathJax's colours, as in a
+ * formula. As there, that's the only mark of where focus is: the element read out has it, and no
+ * outline.
+ */
+.scorewrap-speech {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 0;
+	right: 0;
+	pointer-events: none;
+}
+/* (More particular than a page's own outline for whatever has focus.) */
+.scorewrap-speech:focus {
+	outline: none;
+}
+.scorewrap-highlight {
+	position: absolute;
+	pointer-events: none;
+	background: rgba(0, 0, 255, 0.2);
+}
+@media (prefers-color-scheme: dark) {
+	.scorewrap-highlight {
+		background: rgba(132, 132, 255, 0.3);
+	}
+}
+@media (forced-colors: active) {
+	.scorewrap-highlight {
+		outline: 2px solid Highlight;
+	}
 }
