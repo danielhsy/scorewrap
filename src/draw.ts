@@ -46,8 +46,10 @@ const EM = 450;
 // Around a line of music: above, and below the words (their descenders, and the next line).
 const ABOVE = 60;
 const BELOW = 330;
-// The last line may stretch this much; past that it stops short of the edge.
-const MAX_STRETCH = 1.65;
+// A line may be squeezed to fit another bar: the room after each note, to this much of it.
+const SHRINK = 0.6;
+// What a note keeps after it, past what's drawn, however much it's squeezed.
+const CLEAR = 30;
 // The staff's lines, a little thicker than Verovio's 13, which fade at this size.
 const STAFF_LINE = 18;
 // Words are measured in Verovio's own Times and drawn in the page's serif, which runs a little wider.
@@ -510,7 +512,8 @@ function cut(
 	graces: Set<string>,
 	beats: Map<string, Beat>,
 	labels: Labels,
-	words: Words
+	words: Words,
+	ends: Map<string, number>
 ): Element {
 	const [, , width, height] = String(drawing.properties.viewBox).split(' ').map(Number);
 	const measures = findAll(drawing, 'measure');
@@ -817,22 +820,28 @@ function cut(
 					end
 				);
 			});
-	/** The brackets and spans that go on over one place in the line, drawn this wide. */
-	const goingOn = (at: number, from: number, to: number): Element[] => {
-		const isOver = ({ left, right }: { left: number; right: number }) => left < at && right > at;
+	/**
+	 * The brackets and spans that go on over a stretch of the line up to a gap, and the gap's own (or
+	 * over a place in the line, the gap's only), drawn this wide.
+	 */
+	const goingOn = (x0: number, x1: number, from: number, to: number): Element[] => {
+		const isOver = ({ left, right }: { left: number; right: number }) => left < x1 && right > x0;
+		// Where in it a place is, as it's stretched: a span may start or end on the way.
+		const [start, end] = [along(x0), along(x1, true)];
+		const at = (x: number, past = false) =>
+			from + ((to - from) * (along(x, past) - start)) / (end - start || 1);
 		return [
 			...brackets.filter(isOver).map(({ y }) => line(`M${from} ${y}H${to}`)),
-			...across
-				.filter(isOver)
-				.map((span) => span.draw([partOf(span, at), partOf(span, at, true)], from, to))
+			...across.filter(isOver).map((span) => {
+				const [a, b] = [Math.max(x0, span.left), Math.min(x1, span.right)];
+				const isEnd = b === x1;
+				return span.draw([partOf(span, a), partOf(span, b, isEnd)], at(a), at(b, isEnd));
+			})
 		];
 	};
-	/**
-	 * A gap that stretches, at one place in the line, with any hyphens halfway along. It grows as what's
-	 * before it is wide, as if that stretched: a long note gets more room than a short one.
-	 */
-	const gap = (at: number, grow: number, hyphens: Element[]) => {
-		const drawn = goingOn(at, -1, 101).map((e) => stretched([move(e, 0, -line0)]));
+	/** A gap: the room after a note, from where it's drawn to up to the next. Any hyphens are halfway along. */
+	const gap = (from: number, at: number, grow: number, basis: number, hyphens: Element[]) => {
+		const drawn = goingOn(from, at, -1, 101).map((e) => stretched([move(e, 0, -line0)]));
 		if (hyphens.length) {
 			const middle = draw(at, at + 45, hyphens);
 			middle.properties.className = ['scorewrap-hyphen'];
@@ -840,7 +849,8 @@ function cut(
 			middle.properties.preserveAspectRatio = 'xMinYMin slice';
 			drawn.push(middle);
 		}
-		return el('span', { className: ['scorewrap-gap'], style: `flex-grow:${grow}` }, drawn);
+		const style = `flex-grow:${grow}${basis ? `;flex-basis:${em(basis)}` : ''}`;
+		return el('span', { className: ['scorewrap-gap'], style }, drawn);
 	};
 	/** Where the next note's head is, past any accidental or clef; or the bar line before it. */
 	const headAfter = (i: number): number => {
@@ -905,6 +915,8 @@ function cut(
 
 	const bars: Element[] = [];
 	const widths: number[] = [];
+	// How fast all the bars grow, together.
+	let grows = 0;
 	// The box each of the tune's bars is in: bars that a tie joins share one.
 	const boxOf: number[] = [];
 	// A change of time is drawn in room at the start of its bar. It's shown at the end of the bar before
@@ -1001,8 +1013,43 @@ function cut(
 		if (!boxes.some((box) => box.groups.includes(group)))
 			holding.get(pieces[group.first])!.push(...group.beams);
 	const boxAt = new Map(boxes.map((box) => [box.from, box]));
-	/** How much each gap grows as the line stretches: as what's before it is wide, or its stems apart. */
-	const grows = new Map<number, number>();
+	/**
+	 * Where what's drawn in some pieces ends: its shapes, and its words, as Verovio measured them. Not
+	 * hyphens, or what goes over several notes: they're drawn in the gap after, as far as they go.
+	 */
+	const isHyphen = (e: Element) =>
+		e.tagName === 'text' && e.properties.textAnchor === 'middle' && toText(e).trim() === '-';
+	const drawnTo = (i: number, next: number): number => {
+		let right = pieces[i].from;
+		for (const node of pieces.slice(i, next).flatMap((p) => holding.get(p)!)) {
+			right = Math.max(right, rightOf(node, symbols));
+			visit(node, 'element', (e) => {
+				if (isHyphen(e)) return SKIP;
+				const end = ends.get(String(e.properties.id));
+				if (end !== undefined) right = Math.max(right, end);
+			});
+		}
+		return Math.min(endOf(next - 1), right + CLEAR);
+	};
+	/**
+	 * Each gap, after the run it follows: where that's drawn to, its room up to the next, and how far
+	 * apart the notes either side are (in a beamed group's box, their stems). A line is justified: it's
+	 * stretched as if the music were drawn wider, each gap growing as its notes are apart, so a long
+	 * note gets more room than a short one; and it's squeezed, to fit another bar, as space between
+	 * words is, each gap giving up some of its room, so that close notes stay close. In a box, its gaps
+	 * change as its stems are apart, so they stay at the beams; it's squeezed as much as all of them
+	 * have room to.
+	 */
+	interface Gap {
+		end: number;
+		room: number;
+		box?: Box;
+		apart: number;
+		/** How wide it is, squeezed, and how much it grows. */
+		least: number;
+		grow: number;
+	}
+	const gapAfter = new Map<number, Gap>();
 	let inBox: Box | undefined;
 	for (const [n, { i, next }] of runs.entries()) {
 		inBox = boxAt.get(n) ?? (inBox && n <= inBox.to ? inBox : undefined);
@@ -1010,9 +1057,19 @@ function cut(
 		if (after?.bar === last.bar && last.kind === 'note') {
 			// A run without a stem of the group's is taken where it starts.
 			const at = (run: number) => inBox?.at.get(run) ?? pieces[runs[run].i].from;
-			const grow = inBox && n < inBox.to ? at(n + 1) - at(n) : after.from - pieces[i].from;
-			grows.set(after.from, Math.max(1, Math.round(grow)));
-			gaps.set(after.from, grow * STRETCH);
+			const box = inBox && n < inBox.to ? inBox : undefined;
+			const end = drawnTo(i, next);
+			const room = after.from - end;
+			const apart = box ? at(n + 1) - at(n) : after.from - pieces[i].from;
+			gapAfter.set(n, {
+				end,
+				room,
+				box,
+				apart,
+				least: room * SHRINK,
+				grow: Math.max(1, Math.round(apart))
+			});
+			gaps.set(after.from, apart * STRETCH);
 		}
 		const time = after?.bar !== last.bar && after && times.get(after.bar);
 		const isTied = across.some(
@@ -1022,20 +1079,49 @@ function cut(
 		if (time) gaps.set(after.from, widthOf(time));
 		else if (after?.bar !== last.bar && isTied) gaps.set(after.from, TIE_ROOM);
 	}
+	/** How much each box grows, as a whole. */
+	const boxGrows = new Map<Box, number>();
+	for (const box of boxes) {
+		const inIt = [...gapAfter.values()].filter((g) => g.box === box);
+		const [spare, apart] = [0, 0].map((_, k) =>
+			inIt.reduce((sum, g) => sum + (k ? g.apart : g.room), 0)
+		);
+		const squeeze = Math.min(
+			(1 - SHRINK) * spare,
+			apart * Math.min(...inIt.map((g) => g.room / g.apart))
+		);
+		boxGrows.set(
+			box,
+			inIt.reduce((sum, g) => sum + g.grow, 0)
+		);
+		for (const g of inIt) g.least = g.room - (g.apart * squeeze) / apart;
+	}
 	// The box a beamed group is drawn in, while it's being filled.
-	let open: { box: Box; from: number; children: Element[]; grows: number } | undefined;
+	let open:
+		{ box: Box; from: number; children: Element[]; grows: number; least: number } | undefined;
+	// How narrow a bar can be: as it's drawn, with its gaps squeezed.
+	let least = 0;
 	for (const [n, { i, next }] of runs.entries()) {
 		const starts = boxAt.get(n);
-		if (starts) open = { box: starts, from: pieces[i].from, children: [], grows: 0 };
+		if (starts)
+			open = {
+				box: starts,
+				from: pieces[i].from,
+				children: [],
+				grows: boxGrows.get(starts) ?? 0,
+				least: 0
+			};
 		for (const piece of pieces.slice(i, next)) boxOf[piece.bar] ??= bars.length;
 		const last = pieces[next - 1];
 		const after = pieces[next];
 		const isGap = after?.bar === last.bar && gaps.has(after.from);
 		const hyphens = isGap ? last.nodes.flatMap((n) => takeHyphens(n, headAfter(next - 1))) : [];
 		const nodes = pieces.slice(i, next).flatMap((p) => holding.get(p)!);
-		const drawn = draw(pieces[i].from, endOf(next - 1), nodes, [
-			...bracketsOver(pieces[i].from, endOf(next - 1)),
-			...spansOver(pieces[i].from, endOf(next - 1))
+		// Up to the next, or before a gap, as far as anything's drawn.
+		const end = (isGap && gapAfter.get(n)?.end) || endOf(next - 1);
+		const drawn = draw(pieces[i].from, end, nodes, [
+			...bracketsOver(pieces[i].from, end),
+			...spansOver(pieces[i].from, end)
 		]);
 		const warning = next === i + 1 && warnings.get(pieces[i]);
 		if (warning) {
@@ -1045,6 +1131,8 @@ function cut(
 		} else {
 			(open ? open.children : children).push(drawn);
 			wide += endOf(next - 1) - pieces[i].from;
+			if (open) open.least += end - pieces[i].from;
+			else least += end - pieces[i].from;
 		}
 		if (open?.box.to === n) {
 			// The beams, from the first stem to the last, wherever the box puts them.
@@ -1061,32 +1149,38 @@ function cut(
 			);
 			// Physical, as music goes left to right whatever the page does; and a build can't flatten styles
 			// written here.
-			const style = `left:${em(first - open.from)};right:${em(endOf(next - 1) - last)}`;
+			const style = `left:${em(first - open.from)};right:${em(end - last)}`;
 			const beamsBox = el('span', { className: ['scorewrap-beams'], style }, [beams]);
 			children.push(
-				el('span', { className: ['scorewrap-beamed'], style: `flex-grow:${open.grows}` }, [
-					...open.children,
-					beamsBox
-				])
+				el(
+					'span',
+					{
+						className: ['scorewrap-beamed'],
+						style: `flex-grow:${open.grows};flex-basis:${em(open.least)}`
+					},
+					[...open.children, beamsBox]
+				)
 			);
 			barGrows += open.grows;
+			least += open.least;
 			open = undefined;
 		}
 		if (after?.bar !== last.bar) {
-			// One with nowhere to stretch doesn't.
-			const most = children.some((e) => e.tagName === 'span') ? wide * MAX_STRETCH : wide;
 			// It grows as its gaps do, so that all of a line's stretch alike.
-			const style = `flex-grow:${barGrows || 1};flex-basis:${em(wide)};max-width:${em(most)}`;
+			// Squeezed, it's as narrow as it can be, so that it wraps only when it can't fit so.
+			const style = `flex-grow:${barGrows || 1};flex-basis:${em(least)}`;
+			grows += barGrows || 1;
 			const inBox = boxOf.flatMap((box, bar) => (box === bars.length ? [bar] : []));
 			children.push(el('div', { className: ['scorewrap-words'] }, words.bars(inBox)));
 			bars.push(el('div', { className: ['scorewrap-bar'], style }, children));
-			widths.push(wide);
+			widths.push(least);
 			children = [lines()];
 			wide = 0;
 			barGrows = 0;
+			least = 0;
 			const room = after && gaps.get(after.from);
 			if (room) {
-				wide = room;
+				wide = least = room;
 				const at = after.from;
 				const time = times.get(after.bar);
 				const from = time ? time.from : at;
@@ -1095,15 +1189,18 @@ function cut(
 						from,
 						from + room,
 						time ? holding.get(time)! : [],
-						goingOn(at, 0, room).map((e) => move(e, from, 0))
+						goingOn(at, at, 0, room).map((e) => move(e, from, 0))
 					)
 				);
 			}
 		} else if (isGap) {
-			const grow = grows.get(after.from) ?? 1;
-			if (open) open.grows += grow;
-			else barGrows += grow;
-			(open ? open.children : children).push(gap(after.from, grow, hyphens));
+			const { grow, least: basis } = gapAfter.get(n)!;
+			if (open) open.least += basis;
+			else {
+				barGrows += grow;
+				least += basis;
+			}
+			(open ? open.children : children).push(gap(end, after.from, grow, basis, hyphens));
 		}
 	}
 
@@ -1159,12 +1256,18 @@ function cut(
 		]);
 	};
 	const clefs = column();
+	// After the last bar, room that grows as an average bar does: so the last line is spaced as if
+	// another bar followed it, and stops short of the edge, as the last line of a paragraph does.
+	const end = el('div', {
+		className: ['scorewrap-end'],
+		style: `flex-grow:${Math.round(grows / bars.length)}`
+	});
 	return el('div', { className: ['scorewrap-tune'] }, [
 		el('svg', { className: ['scorewrap-symbols'] }, [el('defs', {}, shared)]),
 		blank(room - start),
 		// What it's set in, before its bars.
 		el('div', { className: ['scorewrap-words'] }, words.start),
-		el('div', { className: ['scorewrap-bars'], style: marginStyle }, bars),
+		el('div', { className: ['scorewrap-bars'], style: marginStyle }, [...bars, end]),
 		clefs
 	]);
 }
@@ -1203,6 +1306,16 @@ function engrave(
 		return tk.getMEI();
 	}, abc);
 	const drawing = drawn(mei);
+	// Where each thing drawn ends, as Verovio measures it: words too, which the drawing doesn't say.
+	tk.setOptions({ svgBoundingBoxes: true });
+	const ends = new Map<string, number>();
+	visit(fromHtml(tk.renderToSVG(1), { fragment: true }), 'element', (e: Element) => {
+		const id = String(e.properties.id ?? '');
+		const [rect] = elementsOf(e).filter((r) => r.tagName === 'rect');
+		if (id.startsWith('bbox-') && rect)
+			ends.set(id.slice(5), Number(rect.properties.x) + Number(rect.properties.width));
+	});
+	tk.setOptions({ svgBoundingBoxes: false });
 	const starts = startsIn(mei).map(({ bar, mei }) => ({ bar, drawing: drawn(mei) }));
 	// The note of each metronome mark, from a bar with nothing else in it but the words, measured.
 	const beats = new Map<string, Beat>();
@@ -1279,7 +1392,19 @@ function engrave(
 				.flatMap(saying)
 	};
 	const [endings, onsets, graces] = [endingsIn(mei), onsetsIn(mei), gracesIn(mei)];
-	const tune = cut(drawing, prefix, symbols, starts, endings, onsets, graces, beats, labels, words);
+	const tune = cut(
+		drawing,
+		prefix,
+		symbols,
+		starts,
+		endings,
+		onsets,
+		graces,
+		beats,
+		labels,
+		words,
+		ends
+	);
 
 	// A figure for screen readers, not hidden, as it can be reached with the keyboard where it scrolls,
 	// and a list of its bars. What's drawn is hidden, as some would read its words out in pieces.
@@ -1293,6 +1418,11 @@ function engrave(
 		}
 		part.properties.role = 'list';
 		for (const bar of elementsOf(part)) {
+			// The room after the last isn't a bar.
+			if (classesOf(bar) !== `${CLASS}bar`) {
+				bar.properties.ariaHidden = 'true';
+				continue;
+			}
 			bar.properties.role = 'listitem';
 			for (const drawn of elementsOf(bar))
 				if (!isWords(drawn)) drawn.properties.ariaHidden = 'true';

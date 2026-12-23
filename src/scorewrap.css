@@ -69,6 +69,10 @@
 	display: flex;
 	flex-wrap: wrap;
 }
+/* After the last bar: room that grows, so that the last line can stop short. */
+.scorewrap-end {
+	flex-basis: 0;
+}
 .scorewrap-bar {
 	position: relative;
 	flex: 1 0 auto;

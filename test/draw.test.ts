@@ -68,11 +68,11 @@ describe('a tune, drawn', () => {
 		const boxes = html.split('class="scorewrap-beamed"').slice(1);
 		expect(boxes).toHaveLength(2);
 		for (const box of boxes) {
-			const [, grow] = /^ style="flex-grow:(\d+)"/.exec(box)!;
+			const [, grow] = /^ style="flex-grow:(\d+)[;"]/.exec(box)!;
 			const inner = [
 				...box
 					.split('class="scorewrap-beams"')[0]
-					.matchAll(/class="scorewrap-gap" style="flex-grow:(\d+)"/g)
+					.matchAll(/class="scorewrap-gap" style="flex-grow:(\d+)[;"]/g)
 			];
 			// Three gaps between four notes, which add up to the box's.
 			expect(inner).toHaveLength(3);
@@ -87,6 +87,51 @@ describe('a tune, drawn', () => {
 		expect(inBoxes.reduce((sum, beams) => sum + count(beams, /<polygon/g), 0)).toBe(
 			count(html, /<polygon/g)
 		);
+	});
+
+	it('squeezes a bar to fit another on its line: to its notes, as drawn, and part of the room after each', async () => {
+		const page = await scorewrap();
+		const drawn = page.draw(STAVES);
+		type Node = { tagName?: string; properties?: Record<string, unknown>; children?: Node[] };
+		const classOf = (n: Node) => String(n.properties?.className ?? '');
+		const styleOf = (n: Node, name: string) =>
+			Number(new RegExp(`${name}:([\\d.]+)em`).exec(String(n.properties?.style ?? ''))?.[1] ?? 0);
+		const all = (n: Node, name: string): Node[] =>
+			(n.children ?? []).flatMap((c) => [...(classOf(c) === name ? [c] : []), ...all(c, name)]);
+		/** How narrow what's in a bar, or a beamed group's box, can be: its drawings, and its gaps squeezed. */
+		const least = (box: Node): number =>
+			(box.children ?? []).reduce((sum, c) => {
+				if (c.tagName === 'svg' && !classOf(c))
+					return sum + parseFloat(String(c.properties!.width));
+				if (['scorewrap-gap', 'scorewrap-beamed'].includes(classOf(c)))
+					return sum + styleOf(c, 'flex-basis');
+				return sum;
+			}, 0);
+		const bars = all(drawn as Node, 'scorewrap-bar');
+		expect(bars).toHaveLength(2);
+		for (const box of [...bars, ...all(drawn as Node, 'scorewrap-beamed')])
+			expect(Math.abs(least(box) - styleOf(box, 'flex-basis'))).toBeLessThan(0.02);
+		// Each gap starts at part of its room, and grows from there.
+		const gaps = all(drawn as Node, 'scorewrap-gap');
+		expect(gaps.length).toBeGreaterThan(4);
+		expect(gaps.every((gap) => styleOf(gap, 'flex-basis') > 0)).toBe(true);
+	});
+
+	it('stretches every line but the last to the edge, and the last as if another bar followed it', async () => {
+		const html = await render(STAVES);
+		// No bar stops growing, so none can leave its line short.
+		expect(html).not.toContain('max-width');
+		const grows = [...html.matchAll(/class="scorewrap-bar" style="flex-grow:(\d+)/g)].map(
+			(m) => +m[1]
+		);
+		expect(grows).toHaveLength(2);
+		// After the last, room that grows as an average bar does, which isn't read out as a bar.
+		const end =
+			/<div class="scorewrap-end" style="flex-grow:(\d+)" aria-hidden="true"><\/div><\/div>/.exec(
+				html
+			);
+		expect(Number(end?.[1])).toBe(Math.round((grows[0] + grows[1]) / 2));
+		expect(count(html, /role="listitem"/g)).toBe(2);
 	});
 
 	it('draws a beamed group in its own drawing, whole, where two of its notes are held together', async () => {

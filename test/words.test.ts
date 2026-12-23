@@ -157,7 +157,9 @@ describe('the words in a tune, drawn', () => {
 		visit(fromHtml(html, { fragment: true }), 'element', (node: Element) => {
 			if (node.properties.role === 'list') list = node;
 		});
-		for (const bar of list!.children.filter((n) => n.type === 'element')) {
+		for (const bar of list!.children.filter(
+			(n): n is Element => n.type === 'element' && n.properties.role === 'listitem'
+		)) {
 			const parts = bar.children.filter(
 				(n) => n.type === 'element' && String(n.properties.className) !== 'scorewrap-words'
 			);
